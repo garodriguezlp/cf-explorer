@@ -30,6 +30,7 @@
 //SOURCES env/EnvEditorService.java
 //SOURCES export/EnvExportService.java
 //SOURCES export/EnvFileWriter.java
+//SOURCES export/EnvKeyNormalizer.java
 //SOURCES io/ClipboardSupport.java
 //SOURCES io/LogSetup.java
 //SOURCES keystore/KeystoreEntry.java
@@ -46,6 +47,7 @@
 //SOURCES ui/EnvEditorPage.java
 //SOURCES ui/EnvExportPage.java
 //SOURCES ui/ErrorMessages.java
+//SOURCES ui/ExportModePage.java
 //SOURCES ui/KeystoreViewPage.java
 //SOURCES ui/LoadingView.java
 //SOURCES ui/ShellView.java

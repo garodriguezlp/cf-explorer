@@ -10,6 +10,7 @@ import cf.explorer.catalog.CloudFoundryCatalogClient;
 import cf.explorer.catalog.CloudFoundryException;
 import cf.explorer.env.EnvEditorService;
 import cf.explorer.export.EnvExportService;
+import cf.explorer.export.EnvKeyNormalizer;
 import cf.explorer.keystore.KeystoreService;
 import cf.explorer.lifecycle.AppDeletionService;
 import cf.explorer.lifecycle.AppLifecycleService;
@@ -17,6 +18,8 @@ import cf.explorer.model.ShellCommand;
 import cf.explorer.model.ShellState;
 import cf.explorer.ui.AppDeletePage;
 import cf.explorer.ui.ApplicationCatalogPage;
+import cf.explorer.ui.EnvExportPage;
+import cf.explorer.ui.ExportModePage;
 import cf.explorer.ui.ShellView;
 import dev.tamboui.buffer.Buffer;
 import dev.tamboui.layout.Rect;
@@ -111,15 +114,19 @@ class ExplorerCommandsTest {
         openedUrl.get());
     assertEquals("Opened billing-api in Apps Manager.", state.status());
 
-    // /export runs off render thread and renders safe summary without leaking values
+    // /export opens mode chooser, then runs off render thread and renders safe summary without leaking values
     type(state, "/export");
     state.confirm();
+    assertTrue(state.activePage() instanceof ExportModePage);
+    assertTrue(worker.isEmpty());
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
     assertTrue(render(state).contains("Exporting environment for billing-api..."));
     worker.remove().run();
     dispatch.remove().run();
     String exportScreen = render(state);
     assertTrue(exportScreen.contains("Environment Exported"), exportScreen);
     assertTrue(exportScreen.contains("billing-api"), exportScreen);
+    assertTrue(exportScreen.contains("Raw (original names)"), exportScreen);
     assertTrue(exportScreen.contains("copying path to clipboard failed"), exportScreen);
     assertFalse(exportScreen.contains("do-not-display"), exportScreen);
     state.cancel();
@@ -149,8 +156,10 @@ class ExplorerCommandsTest {
     dispatch.remove().run();
     assertEquals("Catalog refreshed.", state.status());
 
-    // Ctrl+E opens the export page, where Ctrl+R is unavailable and Ctrl+B returns
+    // Ctrl+E opens the mode chooser, then export page, where Ctrl+R is unavailable and Ctrl+B returns
     assertTrue(state.runShortcut('e'));
+    assertTrue(state.activePage() instanceof ExportModePage);
+    ShellView.handleKey(KeyEvent.ofChar('r'), state, () -> {});
     assertTrue(render(state).contains("Exporting environment for billing-api"));
     worker.remove().run();
     dispatch.remove().run();
@@ -740,6 +749,110 @@ class ExplorerCommandsTest {
     assertTrue(state.status().startsWith(
         "\u2717 Delete failed for auth-worker: Delete app was rejected"), state.status());
     assertEquals("auth-worker", state.selected(ApplicationCatalog.App.class).name());
+  }
+
+  @Test
+  void exportModeChooserSupportsSelectionShortcutsCancellationAndSafeOutcomeReporting() {
+    Queue<Runnable> worker = new ArrayDeque<>();
+    Queue<Runnable> dispatch = new ArrayDeque<>();
+    AtomicReference<String> copiedPath = new AtomicReference<>();
+
+    Map<String, String> vars = new LinkedHashMap<>();
+    vars.put("APP_ENV", "prod-secret-value");
+    vars.put("my.app-url", "https://secret-host.internal/token=123");
+    vars.put("spring.datasource.url", "jdbc:postgresql://secret-db:5432/app");
+    vars.put("dup.key-a", "collision-secret-1");
+    vars.put("dup.keya", "collision-secret-2");
+
+    ApplicationCatalogPage catalogPage = new ApplicationCatalogPage();
+    catalogPage.loaded(new ApplicationCatalog(1, 1, List.of(APP)));
+    EnvExportService envService = new EnvExportService(
+        guid -> vars, temp.resolve("envs"), List.of(), Map.of(),
+        true, text -> { copiedPath.set(text); return true; });
+
+    List<ShellCommand> commands = ExplorerCommands.create(
+        catalogPage,
+        () -> new ApplicationCatalog(1, 1, List.of(APP)),
+        envService,
+        "https://apps.example.com",
+        url -> {},
+        new KeystoreService(g -> Map.of(), "K", "P", temp.resolve("jks"), false, t -> true),
+        worker::add,
+        dispatch::add);
+
+    ShellState state = new ShellState(catalogPage, commands, worker::add, dispatch::add);
+
+    // /export opens mode chooser; Esc cancels cleanly without running export
+    type(state, "/export");
+    state.confirm();
+    assertTrue(state.activePage() instanceof ExportModePage);
+    ExportModePage chooser = (ExportModePage) state.activePage();
+    assertEquals(EnvKeyNormalizer.Mode.RAW, chooser.selectedMode());
+    String chooserScreen = render(state);
+    assertTrue(chooserScreen.contains("Export Environment"), chooserScreen);
+    assertTrue(chooserScreen.contains("Raw (keep original names)"), chooserScreen);
+    assertTrue(chooserScreen.contains("Normalized (shell-safe, Spring-style)"), chooserScreen);
+    assertTrue(worker.isEmpty());
+
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
+    assertNull(state.page());
+    assertEquals("Export cancelled.", state.status());
+    assertEquals(APP, state.selected(ApplicationCatalog.App.class));
+    assertTrue(worker.isEmpty());
+
+    // Ctrl+E -> Down / Up / Down + Enter starts async normalized export
+    ShellView.handleKey(KeyEvent.ofChar('e', KeyModifiers.CTRL), state, () -> {});
+    ExportModePage chooser2 = (ExportModePage) state.activePage();
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.DOWN), state, () -> {});
+    assertEquals(EnvKeyNormalizer.Mode.NORMALIZED, chooser2.selectedMode());
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.UP), state, () -> {});
+    assertEquals(EnvKeyNormalizer.Mode.RAW, chooser2.selectedMode());
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.DOWN), state, () -> {});
+    assertEquals(EnvKeyNormalizer.Mode.NORMALIZED, chooser2.selectedMode());
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+
+    assertTrue(render(state).contains("Exporting environment for billing-api..."));
+    worker.remove().run();
+    dispatch.remove().run();
+
+    assertTrue(state.activePage() instanceof EnvExportPage);
+    assertTrue(copiedPath.get().endsWith("-normalized.env"), copiedPath.get());
+    String normalizedScreen = render(state);
+    assertTrue(normalizedScreen.contains("Environment Exported"), normalizedScreen);
+    assertTrue(normalizedScreen.contains("Normalized (shell-safe, Spring-style)"), normalizedScreen);
+    assertTrue(normalizedScreen.contains(copiedPath.get()), normalizedScreen);
+    assertTrue(normalizedScreen.contains("5 variable(s) (2 renamed, 2 collisions)"), normalizedScreen);
+    assertTrue(normalizedScreen.contains("my.app-url -> MY_APPURL"), normalizedScreen);
+    assertTrue(normalizedScreen.contains("spring.datasource.url -> SPRING_DATASOURCE_URL"),
+        normalizedScreen);
+    assertTrue(normalizedScreen.contains("Left unchanged due to collisions (2):"), normalizedScreen);
+    assertTrue(normalizedScreen.contains("dup.key-a"), normalizedScreen);
+    assertTrue(normalizedScreen.contains("dup.keya"), normalizedScreen);
+    assertTrue(normalizedScreen.contains("collides on DUP_KEYA"), normalizedScreen);
+    assertTrue(normalizedScreen.contains("File path copied to clipboard."), normalizedScreen);
+    // Never leak variable values in the result UI
+    assertFalse(normalizedScreen.contains("prod-secret-value"), normalizedScreen);
+    assertFalse(normalizedScreen.contains("secret-host.internal"), normalizedScreen);
+    assertFalse(normalizedScreen.contains("secret-db"), normalizedScreen);
+    assertFalse(normalizedScreen.contains("collision-secret-1"), normalizedScreen);
+    assertFalse(normalizedScreen.contains("collision-secret-2"), normalizedScreen);
+
+    // Esc returns directly to the catalog (not back to ExportModePage)
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
+    assertNull(state.page());
+    assertEquals(APP, state.selected(ApplicationCatalog.App.class));
+
+    // 'n' shortcut starts normalized export directly; Esc during async load cancels and drops result
+    ShellView.handleKey(KeyEvent.ofChar('e', KeyModifiers.CTRL), state, () -> {});
+    ShellView.handleKey(KeyEvent.ofChar('n'), state, () -> {});
+    assertTrue(render(state).contains("Exporting environment for billing-api..."));
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
+    assertNull(state.page());
+    assertEquals("Cancelled: Exporting environment for billing-api.", state.status());
+    worker.remove().run();
+    dispatch.remove().run();
+    assertNull(state.page());
+    assertEquals(APP, state.selected(ApplicationCatalog.App.class));
   }
 
   private static void type(ShellState state, String input) {

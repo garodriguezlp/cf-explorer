@@ -9,6 +9,7 @@ import cf.explorer.browser.BrowserLauncher;
 import cf.explorer.catalog.ApplicationCatalog;
 import cf.explorer.env.EnvEditorService;
 import cf.explorer.export.EnvExportService;
+import cf.explorer.export.EnvKeyNormalizer;
 import cf.explorer.keystore.KeystoreService;
 import cf.explorer.lifecycle.AppDeletionService;
 import cf.explorer.lifecycle.AppLifecycleService;
@@ -23,6 +24,7 @@ import cf.explorer.ui.ApplicationCatalogPage;
 import cf.explorer.ui.EnvEditorPage;
 import cf.explorer.ui.EnvExportPage;
 import cf.explorer.ui.ErrorMessages;
+import cf.explorer.ui.ExportModePage;
 import cf.explorer.ui.KeystoreViewPage;
 import cf.explorer.ui.LoadingView;
 import dev.tamboui.style.Color;
@@ -178,18 +180,8 @@ public final class ExplorerCommands {
           if (app == null) {
             return;
           }
-          state.openAsyncPage("Exporting environment for " + app.name(), () -> {
-            try (var opMdc = MDC.putCloseable("op", "export");
-                 var appMdc = MDC.putCloseable("app", app.name())) {
-              return new EnvExportPage(envExportService.export(app));
-            } catch (InterruptedException ex) {
-              Thread.currentThread().interrupt();
-              throw new CompletionException(ex);
-            } catch (IOException ex) {
-              LOG.warn("Environment export failed for {} ({})", app.name(), app.guid(), ex);
-              return safeErrorPage(" Export Error ", "Export failed: " + ErrorMessages.describe(ex));
-            }
-          });
+          state.openPage(new ExportModePage(
+              app, mode -> runEnvExport(app, mode, envExportService, state)));
         }));
 
     commands.add(new ShellCommand(
@@ -671,6 +663,28 @@ public final class ExplorerCommands {
       state.showError(op.verb() + " failed for " + app.name()
           + ": The background worker is unavailable.");
     }
+  }
+
+  private static void runEnvExport(
+      ApplicationCatalog.App app,
+      EnvKeyNormalizer.Mode mode,
+      EnvExportService envExportService,
+      ShellState state) {
+    if (state.activePage() instanceof ExportModePage) {
+      state.backNow();
+    }
+    state.openAsyncPage("Exporting environment for " + app.name(), () -> {
+      try (var opMdc = MDC.putCloseable("op", "export");
+           var appMdc = MDC.putCloseable("app", app.name())) {
+        return new EnvExportPage(envExportService.export(app, mode));
+      } catch (InterruptedException ex) {
+        Thread.currentThread().interrupt();
+        throw new CompletionException(ex);
+      } catch (IOException ex) {
+        LOG.warn("Environment export failed for {} ({})", app.name(), app.guid(), ex);
+        return safeErrorPage(" Export Error ", "Export failed: " + ErrorMessages.describe(ex));
+      }
+    });
   }
 
   private static ShellPage safeErrorPage(String title, String message) {

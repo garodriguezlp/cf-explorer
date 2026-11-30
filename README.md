@@ -78,7 +78,7 @@ command view lists each command's shortcut.
 | Command | Shortcut | Available when | What it does |
 |---|---|---|---|
 | `/env` | `Ctrl+L` | An app is selected | Opens the interactive environment editor to fuzzy-search keys and values, add, update, or delete variables |
-| `/export` | `Ctrl+E` | An app is selected | Writes the app's environment to `envs/<app>-<timestamp>.env` and copies the path to the clipboard |
+| `/export` | `Ctrl+E` | An app is selected | Lets you choose **Raw** (keep original names) or **Normalized** (convert invalid shell names to Spring-style env vars), writes `envs/<app>-<timestamp>.env`, and copies the path to the clipboard |
 | `/keystore` | `Ctrl+K` | An app is selected | Decodes the base64 JKS and password variables, writes `jks/<app>-<timestamp>.jks`, and lists each certificate's subject, issuer, and validity |
 | `/open` | `Ctrl+O` | An app is selected | Opens the app in Apps Manager; prints the URL if no browser is available |
 | `/start` | `Ctrl+U` | Selected app is not `STARTED` | Prompts for confirmation, starts the app in the background, and updates the catalog and cache |
@@ -140,9 +140,15 @@ catalog stays; if a filter is set, the first `Esc` clears it), or an export or
 keystore page (returns to the catalog). Results that arrive after you cancel are
 discarded.
 
-Exported `.env` files contain every variable sorted by name, single-quoted and ready
-to `source`. `TRUSTSTORE` is excluded and `SPRING_APPLICATION_JSON` is flattened to a
-single line by default; see `--exclude-key` and `--post-process`.
+Exported `.env` files contain every variable sorted by written name, single-quoted and
+ready to `source`. `/export` opens a mode chooser (`Up`/`Down` + `Enter`, or `r` / `n`;
+`Esc` cancels): **Raw** preserves Cloud Foundry variable names unchanged, while
+**Normalized** leaves valid shell identifiers alone and converts invalid names to
+Spring-style environment names (for example, `my.app-url` to `MY_APPURL`). Collisions
+are detected before writing—conflicting keys are kept unchanged and reported instead of
+overwriting or dropping variables. `TRUSTSTORE` is excluded and `SPRING_APPLICATION_JSON`
+is flattened to a single line by default (matched against original keys); see
+`--exclude-key` and `--post-process`.
 
 ![Keystore inspection page](docs/cf-explorer-keystore.png)
 
@@ -207,7 +213,7 @@ Everything cf-explorer writes lives under `~/.cf-explorer/`, or
 | Path | Contents |
 |---|---|
 | `cache/` | `organizations.json`, `spaces.json`, `apps.json`, used for instant startup |
-| `envs/` | Exported `<app>-<yyyyMMdd-HHmmss>.env` files |
+| `envs/` | Exported `<app>-<yyyyMMdd-HHmmss>.env` (Raw) and `<app>-<yyyyMMdd-HHmmss>-normalized.env` (Normalized) files |
 | `jks/` | Exported `<app>-<yyyyMMdd-HHmmss>.jks` files |
 | `cf-explorer.log` | Single-line session events, warnings, and failure stack traces (no secrets or HTTP bodies unless `--debug` is enabled) |
 
