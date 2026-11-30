@@ -213,7 +213,7 @@ Everything cf-explorer writes lives under `~/.cf-explorer/`, or
 | Path | Contents |
 |---|---|
 | `cache/` | `organizations.json`, `spaces.json`, `apps.json`, used for instant startup |
-| `envs/` | Exported `<app>-<yyyyMMdd-HHmmss>.env` files |
+| `envs/` | Exported `<app>-<yyyyMMdd-HHmmss>.env` (Raw) and `<app>-<yyyyMMdd-HHmmss>-normalized.env` (Normalized) files |
 | `jks/` | Exported `<app>-<yyyyMMdd-HHmmss>.jks` files |
 | `cf-explorer.log` | Single-line session events, warnings, and failure stack traces (no secrets or HTTP bodies unless `--debug` is enabled) |
 

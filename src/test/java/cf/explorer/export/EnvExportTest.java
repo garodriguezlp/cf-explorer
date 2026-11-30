@@ -132,6 +132,7 @@ class EnvExportTest {
         EnvKeyNormalizer.Mode.NORMALIZED,
         LocalDateTime.of(2026, 3, 15, 9, 8, 7));
 
+    assertEquals(envsDir.resolve("billing-api-20260315-090807-normalized.env"), result.path());
     assertEquals(EnvKeyNormalizer.Mode.NORMALIZED, result.mode());
     assertEquals(5, result.writtenCount());
     assertEquals(List.of("secret.api-key"), result.excludedKeys());
@@ -175,6 +176,9 @@ class EnvExportTest {
         EnvKeyNormalizer.Mode.NORMALIZED,
         LocalDateTime.of(2026, 3, 15, 9, 8, 7));
 
+    assertEquals(
+        temp.resolve("collision-envs").resolve("billing-api-20260315-090807-normalized.env"),
+        result.path());
     assertEquals(5, result.writtenCount());
     assertEquals(
         List.of(new EnvKeyNormalizer.Rename("spring.profiles.active", "SPRING_PROFILES_ACTIVE")),
@@ -212,6 +216,8 @@ class EnvExportTest {
 
     EnvExportService.ExportResult raw = service.export(app, EnvKeyNormalizer.Mode.RAW);
     assertEquals(EnvKeyNormalizer.Mode.RAW, raw.mode());
+    assertTrue(raw.path().getFileName().toString().endsWith(".env"));
+    assertFalse(raw.path().getFileName().toString().endsWith("-normalized.env"));
     assertTrue(raw.renamedKeys().isEmpty());
     assertTrue(raw.collisions().isEmpty());
     assertTrue(raw.clipboardCopied());
@@ -221,6 +227,7 @@ class EnvExportTest {
     EnvExportService.ExportResult normalized =
         service.export(app, EnvKeyNormalizer.Mode.NORMALIZED);
     assertEquals(EnvKeyNormalizer.Mode.NORMALIZED, normalized.mode());
+    assertTrue(normalized.path().getFileName().toString().endsWith("-normalized.env"));
     assertEquals(List.of(new EnvKeyNormalizer.Rename("my.app-url", "MY_APPURL")),
         normalized.renamedKeys());
     assertEquals(

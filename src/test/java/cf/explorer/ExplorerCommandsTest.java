@@ -816,6 +816,7 @@ class ExplorerCommandsTest {
     dispatch.remove().run();
 
     assertTrue(state.activePage() instanceof EnvExportPage);
+    assertTrue(copiedPath.get().endsWith("-normalized.env"), copiedPath.get());
     String normalizedScreen = render(state);
     assertTrue(normalizedScreen.contains("Environment Exported"), normalizedScreen);
     assertTrue(normalizedScreen.contains("Normalized (shell-safe, Spring-style)"), normalizedScreen);

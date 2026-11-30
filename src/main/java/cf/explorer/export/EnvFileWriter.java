@@ -73,7 +73,8 @@ public final class EnvFileWriter {
 
     String safeName = sanitizeFilename(app.name());
     Files.createDirectories(envsDir);
-    Path path = envsDir.resolve(safeName + "-" + TIMESTAMP.format(timestamp) + ".env");
+    String suffix = mode == EnvKeyNormalizer.Mode.NORMALIZED ? "-normalized.env" : ".env";
+    Path path = envsDir.resolve(safeName + "-" + TIMESTAMP.format(timestamp) + suffix);
 
     Map<String, String> entries = vars != null ? vars : Map.of();
     List<String> actualExcluded = entries.keySet().stream()
