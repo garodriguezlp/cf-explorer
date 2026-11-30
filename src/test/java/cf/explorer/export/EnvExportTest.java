@@ -109,4 +109,130 @@ class EnvExportTest {
       server.stop();
     }
   }
+
+  @Test
+  void writesNormalizedEnvFileUsingOriginalKeysForExclusionsAndPostProcessors() throws Exception {
+    var app = new ApplicationCatalog.App("g1", "billing-api", "STARTED", "s1", "dev", "o1", "org",
+        "2024-01-01", "2024-01-02");
+    Map<String, String> vars = new LinkedHashMap<>();
+    vars.put("APP_ENV", "prod");
+    vars.put("truststore", "keep-lowercase-valid-id");
+    vars.put("my.app-url", "https://api.example.com");
+    vars.put("my.json-cfg", "\"{\\\"host\\\":\\\"db.internal\\\",   \\\"port\\\":5432}\"");
+    vars.put("secret.api-key", "should-be-excluded");
+    vars.put("secret.apikey", "kept-without-collision-after-exclusion");
+
+    Path envsDir = temp.resolve("normalized-envs");
+    EnvFileWriter.WriteResult result = EnvFileWriter.write(
+        app,
+        vars,
+        List.of("secret.api-key"),
+        Map.of("my.json-cfg", EnvProcessor.JSON),
+        envsDir,
+        EnvKeyNormalizer.Mode.NORMALIZED,
+        LocalDateTime.of(2026, 3, 15, 9, 8, 7));
+
+    assertEquals(EnvKeyNormalizer.Mode.NORMALIZED, result.mode());
+    assertEquals(5, result.writtenCount());
+    assertEquals(List.of("secret.api-key"), result.excludedKeys());
+    assertEquals(List.of("my.json-cfg"), result.postProcessedKeys());
+    assertEquals(
+        List.of(
+            new EnvKeyNormalizer.Rename("my.app-url", "MY_APPURL"),
+            new EnvKeyNormalizer.Rename("my.json-cfg", "MY_JSONCFG"),
+            new EnvKeyNormalizer.Rename("secret.apikey", "SECRET_APIKEY")),
+        result.renamedKeys());
+    assertTrue(result.collisions().isEmpty());
+
+    String content = Files.readString(result.path());
+    assertEquals(
+        "APP_ENV='prod'\n"
+            + "MY_APPURL='https://api.example.com'\n"
+            + "MY_JSONCFG='{\"host\":\"db.internal\", \"port\":5432}'\n"
+            + "SECRET_APIKEY='kept-without-collision-after-exclusion'\n"
+            + "truststore='keep-lowercase-valid-id'\n",
+        content);
+  }
+
+  @Test
+  void normalizedExportKeepsCollidingKeysUnchangedAndReportsThemWithoutDroppingOrOverwriting()
+      throws Exception {
+    var app = new ApplicationCatalog.App("g1", "billing-api", "STARTED", "s1", "dev", "o1", "org",
+        "2024-01-01", "2024-01-02");
+    Map<String, String> vars = new LinkedHashMap<>();
+    vars.put("MY_APPURL", "from-existing");
+    vars.put("my.app-url", "from-dotted");
+    vars.put("dup.key-a", "first-dup");
+    vars.put("dup.keya", "second-dup");
+    vars.put("spring.profiles.active", "cloud");
+
+    EnvFileWriter.WriteResult result = EnvFileWriter.write(
+        app,
+        vars,
+        List.of(),
+        Map.of(),
+        temp.resolve("collision-envs"),
+        EnvKeyNormalizer.Mode.NORMALIZED,
+        LocalDateTime.of(2026, 3, 15, 9, 8, 7));
+
+    assertEquals(5, result.writtenCount());
+    assertEquals(
+        List.of(new EnvKeyNormalizer.Rename("spring.profiles.active", "SPRING_PROFILES_ACTIVE")),
+        result.renamedKeys());
+    assertEquals(
+        List.of(
+            new EnvKeyNormalizer.Collision("dup.key-a", "DUP_KEYA"),
+            new EnvKeyNormalizer.Collision("dup.keya", "DUP_KEYA"),
+            new EnvKeyNormalizer.Collision("my.app-url", "MY_APPURL")),
+        result.collisions());
+
+    String content = Files.readString(result.path());
+    assertEquals(
+        "MY_APPURL='from-existing'\n"
+            + "SPRING_PROFILES_ACTIVE='cloud'\n"
+            + "dup.key-a='first-dup'\n"
+            + "dup.keya='second-dup'\n"
+            + "my.app-url='from-dotted'\n",
+        content);
+  }
+
+  @Test
+  void serviceExportsRawAndNormalizedModesWhilePreservingClipboardBehavior() throws Exception {
+    var app = new ApplicationCatalog.App("g1", "billing-api", "STARTED", "s1", "dev", "o1", "org",
+        "2024-01-01", "2024-01-02");
+    Map<String, String> vars = new LinkedHashMap<>();
+    vars.put("my.app-url", "https://api.example.com");
+    vars.put("dup.key-a", "a");
+    vars.put("dup.keya", "b");
+
+    AtomicReference<String> copiedText = new AtomicReference<>();
+    EnvExportService service = new EnvExportService(
+        guid -> vars, temp.resolve("svc-envs"), List.of(), Map.of(),
+        true, text -> { copiedText.set(text); return true; });
+
+    EnvExportService.ExportResult raw = service.export(app, EnvKeyNormalizer.Mode.RAW);
+    assertEquals(EnvKeyNormalizer.Mode.RAW, raw.mode());
+    assertTrue(raw.renamedKeys().isEmpty());
+    assertTrue(raw.collisions().isEmpty());
+    assertTrue(raw.clipboardCopied());
+    assertEquals(raw.path().toAbsolutePath().toString(), copiedText.get());
+    assertTrue(Files.readString(raw.path()).contains("my.app-url='https://api.example.com'"));
+
+    EnvExportService.ExportResult normalized =
+        service.export(app, EnvKeyNormalizer.Mode.NORMALIZED);
+    assertEquals(EnvKeyNormalizer.Mode.NORMALIZED, normalized.mode());
+    assertEquals(List.of(new EnvKeyNormalizer.Rename("my.app-url", "MY_APPURL")),
+        normalized.renamedKeys());
+    assertEquals(
+        List.of(
+            new EnvKeyNormalizer.Collision("dup.key-a", "DUP_KEYA"),
+            new EnvKeyNormalizer.Collision("dup.keya", "DUP_KEYA")),
+        normalized.collisions());
+    assertTrue(normalized.clipboardCopied());
+    assertEquals(normalized.path().toAbsolutePath().toString(), copiedText.get());
+    String normalizedContent = Files.readString(normalized.path());
+    assertTrue(normalizedContent.contains("MY_APPURL='https://api.example.com'"));
+    assertTrue(normalizedContent.contains("dup.key-a='a'"));
+    assertTrue(normalizedContent.contains("dup.keya='b'"));
+  }
 }

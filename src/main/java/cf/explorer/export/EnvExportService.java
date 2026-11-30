@@ -23,16 +23,22 @@ public final class EnvExportService {
   public record ExportResult(
       String appName,
       Path path,
+      EnvKeyNormalizer.Mode mode,
       int writtenCount,
       List<String> excludedKeys,
       List<String> postProcessedKeys,
+      List<EnvKeyNormalizer.Rename> renamedKeys,
+      List<EnvKeyNormalizer.Collision> collisions,
       boolean clipboardRequested,
       boolean clipboardCopied) {
     public ExportResult {
       Objects.requireNonNull(appName);
       Objects.requireNonNull(path);
+      Objects.requireNonNull(mode);
       excludedKeys = List.copyOf(Objects.requireNonNull(excludedKeys));
       postProcessedKeys = List.copyOf(Objects.requireNonNull(postProcessedKeys));
+      renamedKeys = List.copyOf(Objects.requireNonNull(renamedKeys));
+      collisions = List.copyOf(Objects.requireNonNull(collisions));
     }
   }
 
@@ -55,15 +61,24 @@ public final class EnvExportService {
   }
 
   public ExportResult export(ApplicationCatalog.App app) throws IOException, InterruptedException {
+    return export(app, EnvKeyNormalizer.Mode.RAW);
+  }
+
+  public ExportResult export(ApplicationCatalog.App app, EnvKeyNormalizer.Mode mode)
+      throws IOException, InterruptedException {
     Objects.requireNonNull(app);
+    Objects.requireNonNull(mode);
     Map<String, String> vars = fetcher.fetchEnvironmentVariables(app.guid());
     EnvFileWriter.WriteResult written =
-        EnvFileWriter.write(app, vars, excludeKeys, postProcessors, envsDir);
+        EnvFileWriter.write(app, vars, excludeKeys, postProcessors, envsDir, mode);
     boolean copied = copyToClipboard && clipboard.copy(written.path().toAbsolutePath().toString());
-    LOG.info("Exported environment for app {} ({}) to {}: written={} excluded={} postProcessed={} clipboardCopied={}",
-        app.name(), app.guid(), written.path(), written.writtenCount(),
+    LOG.info(
+        "Exported environment for app {} ({}) to {}: mode={} written={} renamed={} collisions={} excluded={} postProcessed={} clipboardCopied={}",
+        app.name(), app.guid(), written.path(), mode, written.writtenCount(),
+        written.renamedKeys().size(), written.collisions().size(),
         written.excludedKeys().size(), written.postProcessedKeys().size(), copied);
-    return new ExportResult(app.name(), written.path(), written.writtenCount(),
-        written.excludedKeys(), written.postProcessedKeys(), copyToClipboard, copied);
+    return new ExportResult(app.name(), written.path(), mode, written.writtenCount(),
+        written.excludedKeys(), written.postProcessedKeys(), written.renamedKeys(),
+        written.collisions(), copyToClipboard, copied);
   }
 }
