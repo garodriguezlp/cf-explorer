@@ -19,6 +19,7 @@ import cf.explorer.model.ShellCommand;
 import cf.explorer.model.ShellCommands;
 import cf.explorer.model.ShellPage;
 import cf.explorer.model.ShellState;
+import cf.explorer.truststore.TruststoreConverter;
 import cf.explorer.truststore.TruststoreService;
 import cf.explorer.ui.AppDeletePage;
 import cf.explorer.ui.ApplicationCatalogPage;
@@ -29,6 +30,7 @@ import cf.explorer.ui.ExportModePage;
 import cf.explorer.ui.ExportTruststorePage;
 import cf.explorer.ui.KeystoreViewPage;
 import cf.explorer.ui.LoadingView;
+import cf.explorer.ui.TruststoreConvertPage;
 import cf.explorer.ui.TruststorePathPage;
 import cf.explorer.ui.TruststoreViewPage;
 import dev.tamboui.style.Color;
@@ -37,6 +39,7 @@ import dev.tamboui.toolkit.event.EventResult;
 import dev.tamboui.tui.event.KeyCode;
 import dev.tamboui.tui.event.KeyEvent;
 import java.io.IOException;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -755,7 +758,17 @@ public final class ExplorerCommands {
     state.openAsyncPage("Downloading truststore from " + app.name(), () -> {
       try (var opMdc = MDC.putCloseable("op", "truststore");
            var appMdc = MDC.putCloseable("app", app.name())) {
-        return new TruststoreViewPage(truststoreService.pull(preflight, remotePath));
+        TruststoreService.PullResult pulled = truststoreService.pull(preflight, remotePath);
+        return new TruststoreConvertPage(
+            pulled,
+            state,
+            password -> runTruststoreConversion(pulled, password, state),
+            () -> {
+              if (state.activePage() instanceof TruststoreConvertPage) {
+                state.backNow();
+              }
+              state.openPage(new TruststoreViewPage(pulled));
+            });
       } catch (TruststoreService.SafeTruststoreException ex) {
         LOG.warn("Truststore download failed for {} ({}): {}",
             app.name(), app.guid(), ex.getMessage());
@@ -767,6 +780,33 @@ public final class ExplorerCommands {
         LOG.warn("Truststore download failed for {} ({})", app.name(), app.guid(), ex);
         return backOnEnterErrorPage(" Truststore Error ",
             "Truststore download failed: " + ErrorMessages.describe(ex), state);
+      }
+    });
+  }
+
+  private static void runTruststoreConversion(
+      TruststoreService.PullResult pulled,
+      String password,
+      ShellState state) {
+    if (state.activePage() instanceof TruststoreConvertPage) {
+      state.backNow();
+    }
+    state.openAsyncPage("Converting truststore to JKS", () -> {
+      try (var opMdc = MDC.putCloseable("op", "truststore");
+           var appMdc = MDC.putCloseable("app", pulled.appName())) {
+        TruststoreConverter.Conversion conversion =
+            TruststoreConverter.convert(pulled.savedPath(), password);
+        LOG.info("Converted truststore for {} to {} ({} certificate(s))",
+            pulled.appName(), conversion.jksPath(), conversion.certificateCount());
+        return new TruststoreViewPage(pulled, conversion);
+      } catch (TruststoreService.SafeTruststoreException ex) {
+        LOG.warn("Truststore conversion failed for {}: {}", pulled.appName(), ex.getMessage());
+        return new TruststoreViewPage(pulled, null,
+            "JKS conversion failed: " + ex.getMessage(), Clock.systemDefaultZone());
+      } catch (IOException ex) {
+        LOG.warn("Truststore conversion failed for {}", pulled.appName(), ex);
+        return new TruststoreViewPage(pulled, null,
+            "JKS conversion failed: " + ErrorMessages.describe(ex), Clock.systemDefaultZone());
       }
     });
   }

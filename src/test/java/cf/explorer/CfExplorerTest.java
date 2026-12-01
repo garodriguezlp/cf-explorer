@@ -165,7 +165,12 @@ class CfExplorerTest {
     assertEquals(home.resolve(".cf-explorer").resolve("prod"), config.profileDir());
     assertEquals(home.resolve(".cf-explorer").resolve("prod").resolve("cache"), config.cacheDir());
     assertEquals(home.resolve(".cf-explorer").resolve("prod").resolve("envs"), config.envsDir());
-    assertEquals(home.resolve(".cf-explorer").resolve("prod").resolve("jks"), config.jksDir());
+    assertEquals(home.resolve(".cf-explorer").resolve("prod").resolve("keystores"),
+        config.keystoresDir());
+    assertEquals(home.resolve(".cf-explorer").resolve("prod").resolve("certs"), config.certsDir());
+    assertEquals(home.resolve(".cf-explorer").resolve("prod").resolve("logs"), config.logsDir());
+    assertEquals(home.resolve(".cf-explorer").resolve("prod").resolve("logs")
+        .resolve("cf-explorer.log"), config.logFile());
   }
 
   @Test
@@ -214,7 +219,7 @@ class CfExplorerTest {
         sysProps::get, Map.of("CF_DEBUG_LAB", "true")::get);
     assertTrue(labConfig.debug());
     assertEquals(
-        home.resolve(".cf-explorer").resolve("lab").resolve("cf-explorer.log"),
+        home.resolve(".cf-explorer").resolve("lab").resolve("logs").resolve("cf-explorer.log"),
         labConfig.logFile());
 
     CfExplorer negated = new CfExplorer();

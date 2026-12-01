@@ -49,7 +49,7 @@ final class ExplorerScreen extends ToolkitApp {
         config.postProcessors(), config.copyToClipboard(), clipboard);
     KeystoreService keystoreService = new KeystoreService(
         client::fetchEnvironmentVariables, config.keystoreVar(), config.keystorePasswordVar(),
-        config.jksDir(), config.copyToClipboard(), clipboard);
+        config.keystoresDir(), config.copyToClipboard(), clipboard);
     AppLifecycleService lifecycleService = new AppLifecycleService(
         client, catalogService::updateCachedApp);
     EnvEditorService envEditorService = new EnvEditorService(
@@ -59,7 +59,7 @@ final class ExplorerScreen extends ToolkitApp {
     TruststoreService truststoreService = new TruststoreService(
         TruststoreService.Api.fromClient(client),
         new AppSshClient(config.skipSslValidation()),
-        config.jksDir(),
+        config.certsDir(),
         config.copyToClipboard(),
         clipboard);
     Executor worker = ForkJoinPool.commonPool();
