@@ -47,6 +47,8 @@ public final class KeystoreViewPage implements ShellPage {
     List<Element> header = new ArrayList<>();
     header.add(text(" Application:  " + result.appName()).fg(Color.BRIGHT_WHITE).bold());
     header.add(text(" Saved to:     " + result.jksPath().toAbsolutePath()).fg(Color.LIGHT_GREEN));
+    header.add(text(" Password in:  " + result.passwordPath().toAbsolutePath())
+        .fg(Color.LIGHT_GREEN));
     if (result.clipboardRequested()) {
       if (result.clipboardCopied()) {
         header.add(text(" Clipboard:    File path copied to clipboard.").fg(Color.LIGHT_GREEN));

@@ -35,6 +35,7 @@
 //SOURCES export/EnvKeyNormalizer.java
 //SOURCES io/ClipboardSupport.java
 //SOURCES io/LogSetup.java
+//SOURCES io/PasswordFile.java
 //SOURCES keystore/KeystoreEntry.java
 //SOURCES keystore/KeystoreService.java
 //SOURCES lifecycle/AppDeletionService.java
@@ -46,6 +47,7 @@
 //SOURCES model/ShellState.java
 //SOURCES truststore/AppSshClient.java
 //SOURCES truststore/HostKeyFingerprint.java
+//SOURCES truststore/TruststoreConverter.java
 //SOURCES truststore/TruststoreService.java
 //SOURCES ui/AppDeletePage.java
 //SOURCES ui/ApplicationCatalogPage.java
@@ -58,6 +60,7 @@
 //SOURCES ui/KeystoreViewPage.java
 //SOURCES ui/LoadingView.java
 //SOURCES ui/ShellView.java
+//SOURCES ui/TruststoreConvertPage.java
 //SOURCES ui/TruststorePathPage.java
 //SOURCES ui/TruststoreViewPage.java
 
@@ -188,7 +191,7 @@ public class CfExplorer implements Callable<Integer> {
       return 1;
     }
     ExplorerConfig config = buildConfig();
-    LogSetup.toFile(config.profileDir(), config.debug());
+    LogSetup.toFile(config.logsDir(), config.debug());
     LOG.info(
         "Session started: version={} java={} os={} env={} api={} uaa={} web={} skipSsl={} fresh={} debug={}",
         VERSION,

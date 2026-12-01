@@ -4,6 +4,7 @@ import cf.explorer.catalog.ApplicationCatalog;
 import cf.explorer.export.EnvExportService;
 import cf.explorer.export.EnvFileWriter;
 import cf.explorer.io.ClipboardSupport;
+import cf.explorer.io.PasswordFile;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -46,11 +47,13 @@ public final class KeystoreService {
       List<KeystoreEntry> entries,
       boolean inspectionFailed,
       boolean clipboardRequested,
-      boolean clipboardCopied) {
+      boolean clipboardCopied,
+      Path passwordPath) {
     public InspectResult {
       Objects.requireNonNull(appName);
       Objects.requireNonNull(jksPath);
       entries = List.copyOf(Objects.requireNonNull(entries));
+      Objects.requireNonNull(passwordPath);
     }
 
     public boolean inspected() {
@@ -89,21 +92,25 @@ public final class KeystoreService {
     Map<String, String> vars = fetcher.fetchEnvironmentVariables(app.guid());
     byte[] keystoreBytes = decodeBase64(vars, keystoreVar, app.name());
     byte[] passwordBytes = decodeBase64(vars, keystorePasswordVar, app.name());
-    char[] passwordChars = new String(passwordBytes, StandardCharsets.UTF_8).toCharArray();
+    String password = new String(passwordBytes, StandardCharsets.UTF_8);
+    char[] passwordChars = password.toCharArray();
     Arrays.fill(passwordBytes, (byte) 0);
 
     try {
       Path jksPath = writeKeystoreFile(app, keystoreBytes, timestamp);
+      Path passwordPath = PasswordFile.write(jksPath, password);
       boolean copied = copyToClipboard && clipboard.copy(jksPath.toAbsolutePath().toString());
       try {
         List<KeystoreEntry> entries = inspectJks(keystoreBytes, passwordChars);
         LOG.info("Exported and inspected keystore for app {} ({}) at {}: entries={}",
             app.name(), app.guid(), jksPath, entries.size());
-        return new InspectResult(app.name(), jksPath, entries, false, copyToClipboard, copied);
+        return new InspectResult(
+            app.name(), jksPath, entries, false, copyToClipboard, copied, passwordPath);
       } catch (Exception ex) {
         LOG.warn("Keystore inspection failed for app {} ({}) at {}",
             app.name(), app.guid(), jksPath, ex);
-        return new InspectResult(app.name(), jksPath, List.of(), true, copyToClipboard, copied);
+        return new InspectResult(
+            app.name(), jksPath, List.of(), true, copyToClipboard, copied, passwordPath);
       }
     } finally {
       Arrays.fill(passwordChars, '\0');

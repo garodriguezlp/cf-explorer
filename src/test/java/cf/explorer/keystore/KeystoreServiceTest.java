@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -39,18 +40,30 @@ class KeystoreServiceTest {
     try {
       CloudFoundryCatalogClient client = new CloudFoundryCatalogClient(
           server.baseUrl(), server.baseUrl(), "admin", "admin");
+      List<String> clipboardCopies = new java.util.ArrayList<>();
       KeystoreService service = new KeystoreService(
           client::fetchEnvironmentVariables, "KEYSTORE", "KEYSTORE_PASSWORD",
-          temp.resolve("jks"), true, text -> true);
+          temp.resolve("keystores"), true, text -> {
+            clipboardCopies.add(text);
+            return true;
+          });
 
       KeystoreService.InspectResult result =
           service.exportAndInspect(APP, LocalDateTime.of(2026, 4, 1, 10, 20, 30));
 
       assertTrue(result.inspected());
       assertTrue(Files.exists(result.jksPath()));
+      assertEquals(temp.resolve("keystores"), result.jksPath().getParent());
       assertEquals("customer-api-20260401-102030.jks", result.jksPath().getFileName().toString());
       assertFalse(result.jksPath().toString().contains("changeit"));
+      assertEquals(result.jksPath().resolveSibling("customer-api-20260401-102030.jks.password"),
+          result.passwordPath());
+      assertTrue(Files.exists(result.passwordPath()));
+      String savedPassword = Files.readString(result.passwordPath(), StandardCharsets.UTF_8);
+      assertFalse(savedPassword.isBlank());
+      assertFalse(savedPassword.endsWith("\n"));
       assertTrue(result.clipboardCopied());
+      assertEquals(List.of(result.jksPath().toAbsolutePath().toString()), clipboardCopies);
       assertFalse(result.entries().isEmpty());
       assertTrue(result.entries().stream().anyMatch(entry -> !entry.alias().isBlank()
           && !entry.subject().isBlank() && !entry.issuer().isBlank()));
@@ -84,6 +97,10 @@ class KeystoreServiceTest {
     KeystoreService.InspectResult partial = badJks.exportAndInspect(APP);
     assertTrue(Files.exists(partial.jksPath()));
     assertFalse(partial.jksPath().toString().contains("super-secret-pw"));
+    assertEquals(partial.jksPath().resolveSibling(partial.jksPath().getFileName() + ".password"),
+        partial.passwordPath());
+    assertTrue(Files.exists(partial.passwordPath()));
+    assertEquals("super-secret-pw", Files.readString(partial.passwordPath(), StandardCharsets.UTF_8));
     assertTrue(partial.inspectionFailed());
     assertTrue(partial.entries().isEmpty());
     assertTrue(partial.clipboardRequested());

@@ -72,12 +72,20 @@ public record ExplorerConfig(
     return profileDir.resolve("envs");
   }
 
-  public Path jksDir() {
-    return profileDir.resolve("jks");
+  public Path keystoresDir() {
+    return profileDir.resolve("keystores");
+  }
+
+  public Path certsDir() {
+    return profileDir.resolve("certs");
+  }
+
+  public Path logsDir() {
+    return profileDir.resolve("logs");
   }
 
   public Path logFile() {
-    return profileDir.resolve("cf-explorer.log");
+    return logsDir().resolve("cf-explorer.log");
   }
 
   public static boolean isValidEnv(String env) {

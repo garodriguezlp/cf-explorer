@@ -16,6 +16,7 @@ import cf.explorer.lifecycle.AppDeletionService;
 import cf.explorer.lifecycle.AppLifecycleService;
 import cf.explorer.model.ShellCommand;
 import cf.explorer.model.ShellState;
+import cf.explorer.truststore.TruststoreConverter;
 import cf.explorer.truststore.TruststoreService;
 import cf.explorer.ui.AppDeletePage;
 import cf.explorer.ui.ApplicationCatalogPage;
@@ -23,6 +24,7 @@ import cf.explorer.ui.EnvExportPage;
 import cf.explorer.ui.ExportModePage;
 import cf.explorer.ui.ExportTruststorePage;
 import cf.explorer.ui.ShellView;
+import cf.explorer.ui.TruststoreConvertPage;
 import cf.explorer.ui.TruststorePathPage;
 import cf.explorer.ui.TruststoreViewPage;
 import dev.tamboui.buffer.Buffer;
@@ -143,6 +145,8 @@ class ExplorerCommandsTest {
     dispatch.remove().run();
     String ksScreen = render(state);
     assertTrue(ksScreen.contains("Keystore Saved (Inspection Failed)"), ksScreen);
+    assertTrue(ksScreen.contains("Password in:"), ksScreen);
+    assertTrue(ksScreen.contains(".jks.password"), ksScreen);
     assertFalse(ksScreen.contains("s3cr3t"), ksScreen);
     state.cancel();
 
@@ -983,12 +987,43 @@ class ExplorerCommandsTest {
     dispatch.remove().run();
 
     assertEquals("cat '/custom/ca.pem'", lastRemoteCmd.get());
+    assertTrue(state.activePage() instanceof TruststoreConvertPage);
+    TruststoreConvertPage convertPage = (TruststoreConvertPage) state.activePage();
+    assertEquals(TruststoreConverter.DEFAULT_PASSWORD, convertPage.inputValue());
+    assertEquals(TruststoreConverter.DEFAULT_PASSWORD.length(), convertPage.inputCursor());
+    assertEquals("JKS Password", convertPage.inputTitle());
+    String convertScreen = render(state);
+    assertTrue(convertScreen.contains("billing-api"), convertScreen);
+    assertTrue(convertScreen.contains(convertPage.result().savedPath().getFileName().toString()),
+        convertScreen);
+    assertTrue(convertScreen.contains("Enter convert to JKS | Esc skip"), convertScreen);
+
+    // Append a character to the default password and submit conversion
+    ShellView.handleKey(KeyEvent.ofChar('!'), state, () -> {});
+    assertEquals("start123!", convertPage.inputValue());
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    assertTrue(render(state).contains("Converting truststore to JKS..."));
+    worker.remove().run();
+    dispatch.remove().run();
+
     assertTrue(state.activePage() instanceof TruststoreViewPage);
+    TruststoreViewPage viewPage = (TruststoreViewPage) state.activePage();
+    assertTrue(viewPage.conversion() != null);
+    assertEquals("start123!",
+        java.nio.file.Files.readString(viewPage.conversion().passwordPath(),
+            StandardCharsets.UTF_8));
     String viewScreen = render(state);
     assertTrue(viewScreen.contains("SHA-256 verified"), viewScreen);
     assertTrue(viewScreen.contains("/custom/ca.pem"), viewScreen);
     assertTrue(viewScreen.contains("1 certificate(s)"), viewScreen);
-    // Esc returns directly to catalog (path page was replaced)
+    assertTrue(viewScreen.contains("JKS:"), viewScreen);
+    assertTrue(viewScreen.contains(viewPage.conversion().jksPath().getFileName().toString()),
+        viewScreen);
+    assertTrue(viewScreen.contains("JKS password:"), viewScreen);
+    assertTrue(viewScreen.contains(viewPage.conversion().passwordPath().getFileName().toString()),
+        viewScreen);
+    assertFalse(viewScreen.contains("start123!"), viewScreen);
+    // Esc returns directly to catalog (path and convert pages were replaced)
     ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
     assertNull(state.page());
 
@@ -1031,7 +1066,7 @@ class ExplorerCommandsTest {
     assertNull(state.page());
     assertEquals("Truststore download cancelled.", state.status());
 
-    // Re-open without TRUSTSTORE, enter a valid path, and download succeeds
+    // Re-open without TRUSTSTORE, enter a valid path, download succeeds, Esc skips JKS conversion
     type(state, "/truststore");
     state.confirm();
     worker.remove().run();
@@ -1043,7 +1078,126 @@ class ExplorerCommandsTest {
     worker.remove().run();
     dispatch.remove().run();
     assertEquals("cat '/var/certs/manual.pem'", lastRemoteCmd.get());
+    assertTrue(state.activePage() instanceof TruststoreConvertPage);
+    Path skippedPem = ((TruststoreConvertPage) state.activePage()).result().savedPath();
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
     assertTrue(state.activePage() instanceof TruststoreViewPage);
+    TruststoreViewPage skippedView = (TruststoreViewPage) state.activePage();
+    assertNull(skippedView.conversion());
+    assertFalse(java.nio.file.Files.exists(TruststoreConverter.jksPathFor(skippedPem)));
+    String skippedScreen = render(state);
+    assertTrue(skippedScreen.contains("/var/certs/manual.pem"), skippedScreen);
+    assertFalse(skippedScreen.contains("JKS password:"), skippedScreen);
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
+    assertNull(state.page());
+  }
+
+  @Test
+  void truststoreConvertRejectsEmptyPasswordAndShowsPemViewWithWarningOnConversionFailure()
+      throws Exception {
+    Queue<Runnable> worker = new ArrayDeque<>();
+    Queue<Runnable> dispatch = new ArrayDeque<>();
+    ApplicationCatalogPage catalogPage = new ApplicationCatalogPage();
+    catalogPage.loaded(new ApplicationCatalog(1, 1, List.of(APP)));
+
+    byte[] badPem = "not a valid pem bundle".getBytes(StandardCharsets.UTF_8);
+    String badSha = sha256Hex(badPem);
+    TruststoreService.Api api = new TruststoreService.Api() {
+      @Override
+      public CloudFoundryCatalogClient.SshEnabled fetchSshEnabled(String appGuid) {
+        return new CloudFoundryCatalogClient.SshEnabled(true, "");
+      }
+
+      @Override
+      public CloudFoundryCatalogClient.SshInfo fetchSshInfo() {
+        return new CloudFoundryCatalogClient.SshInfo("ssh.sys.example", 2222, "cf-ssh", "fp");
+      }
+
+      @Override
+      public String fetchWebProcessGuid(String appGuid) {
+        return "proc-guid-0001";
+      }
+
+      @Override
+      public String requestSshCode(String oauthClient) {
+        return "one-time-code";
+      }
+
+      @Override
+      public Map<String, String> fetchEnvironmentVariables(String appGuid) {
+        return Map.of("TRUSTSTORE", "/etc/ssl/certs/broken.pem");
+      }
+    };
+    TruststoreService.SshExecutor ssh = (target, cmds, maxBytes) -> List.of(
+        new TruststoreService.CommandOutput(0, badPem, false, ""),
+        new TruststoreService.CommandOutput(0,
+            (badSha + "  /etc/ssl/certs/broken.pem\n").getBytes(StandardCharsets.UTF_8),
+            false, ""));
+    TruststoreService tsService = new TruststoreService(
+        api, ssh, temp.resolve("certs-fail"), false, text -> false);
+
+    ShellState state = new ShellState(
+        catalogPage,
+        ExplorerCommands.create(
+            catalogPage,
+            progress -> new ApplicationCatalog(1, 1, List.of(APP)),
+            new EnvExportService(guid -> Map.of(), temp.resolve("envs"), List.of(), Map.of(),
+                false, t -> false),
+            "https://apps.example",
+            url -> {},
+            new KeystoreService(guid -> Map.of(), "K", "P", temp.resolve("ks"), false, t -> false),
+            null,
+            null,
+            null,
+            tsService,
+            "prod",
+            worker::add,
+            dispatch::add),
+        worker::add,
+        dispatch::add);
+
+    type(state, "/truststore");
+    state.confirm();
+    worker.remove().run();
+    dispatch.remove().run();
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    worker.remove().run();
+    dispatch.remove().run();
+
+    // Conversion prompt still appears even when PEM inspection reported failure
+    assertTrue(state.activePage() instanceof TruststoreConvertPage);
+    TruststoreConvertPage convertPage = (TruststoreConvertPage) state.activePage();
+    assertTrue(convertPage.result().inspectionFailed());
+
+    // Clearing the password and pressing Enter stays on the prompt with an error
+    for (int i = 0; i < TruststoreConverter.DEFAULT_PASSWORD.length(); i++) {
+      ShellView.handleKey(KeyEvent.ofKey(KeyCode.BACKSPACE), state, () -> {});
+    }
+    assertEquals("", convertPage.inputValue());
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    assertTrue(state.activePage() instanceof TruststoreConvertPage);
+    assertTrue(worker.isEmpty());
+    assertTrue(state.status().contains("The JKS password must not be empty."), state.status());
+
+    // Entering a secret password and submitting fails safely onto TruststoreViewPage with warning
+    for (char c : "top-secret-pw".toCharArray()) {
+      ShellView.handleKey(KeyEvent.ofChar(c), state, () -> {});
+    }
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    assertTrue(render(state).contains("Converting truststore to JKS..."));
+    worker.remove().run();
+    dispatch.remove().run();
+
+    assertTrue(state.activePage() instanceof TruststoreViewPage);
+    TruststoreViewPage viewPage = (TruststoreViewPage) state.activePage();
+    assertNull(viewPage.conversion());
+    assertTrue(viewPage.conversionError() != null);
+    String viewScreen = render(state);
+    assertTrue(viewScreen.contains("JKS warning:"), viewScreen);
+    assertTrue(viewScreen.contains("/etc/ssl/certs/broken.pem"), viewScreen);
+    assertFalse(viewScreen.contains("top-secret-pw"), viewScreen);
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
+    assertNull(state.page());
   }
 
   @Test

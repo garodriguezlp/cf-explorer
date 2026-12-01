@@ -48,14 +48,19 @@ Maven is the development build. Keep both working from the same sources:
 ## Security and errors
 
 - By default (`--no-debug`), never log secrets, passwords, tokens, environment values, or raw
-  HTTP bodies, and never expose them in `/export`, `/keystore`, or `/truststore` summaries. When `--debug`
+  HTTP bodies, and never expose them in `/export`, `/keystore`, or `/truststore` summaries.
+  As an explicit product exception, exported keystores and converted truststore JKS files write
+  their plaintext password to a sibling `<artifact>.password` sidecar (`rw-------` on POSIX via
+  `io.PasswordFile`), and the `/truststore` conversion prompt (`ui.TruststoreConvertPage`)
+  edits the JKS password unmasked in the shared input bar; result summaries, clipboard contents,
+  file names, and logs still never contain password values. When `--debug`
   (`CF_DEBUG[_<ENV>]`) is explicitly enabled, full HTTP requests, responses, and unredacted
-  exception details are written to `cf-explorer.log`, and the TUI must display a persistent
+  exception details are written to `logs/cf-explorer.log`, and the TUI must display a persistent
   global warning banner noting that sensitive data may be logged. The interactive `/env` editor
   displays keys and values on screen so users can inspect and edit them directly.
   User-facing failure text comes from `ui.ErrorMessages.describe`, `CloudFoundryException`,
   `KeystoreService.SafeKeystoreException`, or `TruststoreService.SafeTruststoreException`, never from an arbitrary exception message.
-- Logs go to `~/.cf-explorer[/<env>]/cf-explorer.log` via `io.LogSetup`; nothing may write
+- Logs go to `~/.cf-explorer[/<env>]/logs/cf-explorer.log` via `io.LogSetup`; nothing may write
   to stdout or stderr while the TUI is running.
 - TLS verification is on by default. Trust-all is only allowed behind
   `--skip-ssl-validation`.
