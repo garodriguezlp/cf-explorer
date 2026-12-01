@@ -3,8 +3,9 @@
 An interactive terminal browser for Cloud Foundry. Filter every application across
 your organizations and spaces, start, stop, restart, or restage apps in the
 background, interactively inspect and edit an app's environment variables, export an
-app's environment to a `.env` file, decode and inspect its JKS keystore, or open it
-in Apps Manager, all from one command-driven screen.
+app's environment to a `.env` file, decode and inspect its JKS keystore, download and
+inspect its container CA truststore over CF SSH, or open it in Apps Manager, all from
+one command-driven screen.
 
 ![cf-explorer catalog with command suggestions](docs/cf-explorer-catalog.png)
 
@@ -67,7 +68,10 @@ jbang mock-server@garodriguezlp/cf-explorer     # or ./jbang mock-server
 jbang cf-explorer@garodriguezlp/cf-explorer     # or ./jbang cf-explorer
 ```
 
-The mock listens on `http://localhost:9090` and accepts `admin` / `admin`.
+The mock listens on `http://localhost:9090` (accepting `admin` / `admin`) and embeds a
+mock CF SSH proxy on port `2222` (`--ssh-port`) serving the JDK CA bundle at
+`/etc/ssl/certs/ca-certificates.crt`, so `/truststore` and `/export` truststore downloads
+work out of the box.
 
 ## Using the shell
 
@@ -78,8 +82,9 @@ command view lists each command's shortcut.
 | Command | Shortcut | Available when | What it does |
 |---|---|---|---|
 | `/env` | `Ctrl+L` | An app is selected | Opens the interactive environment editor to fuzzy-search keys and values, add, update, or delete variables |
-| `/export` | `Ctrl+E` | An app is selected | Lets you choose **Raw** (keep original names) or **Normalized** (convert invalid shell names to Spring-style env vars), writes `envs/<app>-<timestamp>.env`, and copies the path to the clipboard |
+| `/export` | `Ctrl+E` | An app is selected | Lets you choose **Raw** (keep original names) or **Normalized** (convert invalid shell names to Spring-style env vars), optionally downloads the app's `TRUSTSTORE` over SSH and writes its local path into the file, writes `envs/<app>-<timestamp>.env`, and copies the path to the clipboard |
 | `/keystore` | `Ctrl+K` | An app is selected | Decodes the base64 JKS and password variables, writes `jks/<app>-<timestamp>.jks`, and lists each certificate's subject, issuer, and validity |
+| `/truststore` | | An app is selected | Checks CF SSH access and the app's `TRUSTSTORE` environment variable (prompting for a remote path if absent or invalid), downloads and SHA-256 verifies it over CF SSH into `jks/<app>-<timestamp>-<basename>`, copies the path, and inspects each X.509 certificate |
 | `/open` | `Ctrl+O` | An app is selected | Opens the app in Apps Manager; prints the URL if no browser is available |
 | `/start` | `Ctrl+U` | Selected app is not `STARTED` | Prompts for confirmation, starts the app in the background, and updates the catalog and cache |
 | `/stop` | `Ctrl+P` | Selected app is not `STOPPED` | Prompts for confirmation, stops the app in the background, and updates the catalog and cache |
@@ -116,7 +121,7 @@ terminal:
 
 - **Catalog loading** shows a checklist for sign-in, organizations, spaces, and apps
   (with `x of y` counts from the API), a progress gauge, and the elapsed time.
-- **`/export` and `/keystore`** show an animated working page with the elapsed time,
+- **`/export`, `/keystore`, and `/truststore`** show an animated working page with the elapsed time,
   plus a reassurance line after 10 seconds.
 - **`/start`, `/stop`, `/restart`, and `/restage`** ask for inline confirmation
   (`Enter`/`y` to confirm, `Esc`/`n` to cancel) showing the target organization,
@@ -149,6 +154,12 @@ are detected before writing—conflicting keys are kept unchanged and reported i
 overwriting or dropping variables. `TRUSTSTORE` is excluded and `SPRING_APPLICATION_JSON`
 is flattened to a single line by default (matched against original keys); see
 `--exclude-key` and `--post-process`.
+
+When an app defines a `TRUSTSTORE` environment variable (matched case-insensitively)
+holding a valid absolute container path, `/export` offers to download that CA truststore
+over Cloud Foundry SSH into `jks/` and write `TRUSTSTORE='<absolute local path>'` into the
+exported `.env` file. Declining or an SSH failure never fails the export—the `.env` file
+is written without `TRUSTSTORE` and the result page notes what happened.
 
 ![Keystore inspection page](docs/cf-explorer-keystore.png)
 
@@ -214,7 +225,7 @@ Everything cf-explorer writes lives under `~/.cf-explorer/`, or
 |---|---|
 | `cache/` | `organizations.json`, `spaces.json`, `apps.json`, used for instant startup |
 | `envs/` | Exported `<app>-<yyyyMMdd-HHmmss>.env` (Raw) and `<app>-<yyyyMMdd-HHmmss>-normalized.env` (Normalized) files |
-| `jks/` | Exported `<app>-<yyyyMMdd-HHmmss>.jks` files |
+| `jks/` | Exported `<app>-<yyyyMMdd-HHmmss>.jks` keystores and downloaded `<app>-<yyyyMMdd-HHmmss>-<basename>` CA truststores |
 | `cf-explorer.log` | Single-line session events, warnings, and failure stack traces (no secrets or HTTP bodies unless `--debug` is enabled) |
 
 ## Upgrading from the previous version
@@ -268,6 +279,7 @@ published `cf-explorer@garodriguezlp/cf-explorer` path is covered before it ship
 | `cf.explorer.env` | Environment variable draft staging, fuzzy search, and `PATCH` service |
 | `cf.explorer.export` | `.env` formatting and export |
 | `cf.explorer.keystore` | JKS decoding, file writing, and certificate inspection |
+| `cf.explorer.truststore` | Cloud Foundry SSH client, host-key verification, CA truststore download, and PEM certificate inspection |
 | `cf.explorer.lifecycle` | App `start`, `stop`, `restart`, and multi-step `restage` orchestration |
 | `cf.explorer.browser` | Apps Manager URLs and browser launch |
 | `cf.explorer.io` | Clipboard and log setup |

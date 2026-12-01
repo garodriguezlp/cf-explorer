@@ -16,11 +16,15 @@ import cf.explorer.lifecycle.AppDeletionService;
 import cf.explorer.lifecycle.AppLifecycleService;
 import cf.explorer.model.ShellCommand;
 import cf.explorer.model.ShellState;
+import cf.explorer.truststore.TruststoreService;
 import cf.explorer.ui.AppDeletePage;
 import cf.explorer.ui.ApplicationCatalogPage;
 import cf.explorer.ui.EnvExportPage;
 import cf.explorer.ui.ExportModePage;
+import cf.explorer.ui.ExportTruststorePage;
 import cf.explorer.ui.ShellView;
+import cf.explorer.ui.TruststorePathPage;
+import cf.explorer.ui.TruststoreViewPage;
 import dev.tamboui.buffer.Buffer;
 import dev.tamboui.layout.Rect;
 import dev.tamboui.terminal.Frame;
@@ -855,12 +859,451 @@ class ExplorerCommandsTest {
     assertEquals(APP, state.selected(ApplicationCatalog.App.class));
   }
 
+  @Test
+  void truststoreCommandRunsPreflightPathEditDownloadErrorPageAndDropsStaleResults()
+      throws Exception {
+    Queue<Runnable> worker = new ArrayDeque<>();
+    Queue<Runnable> dispatch = new ArrayDeque<>();
+    ApplicationCatalogPage catalogPage = new ApplicationCatalogPage();
+    catalogPage.loaded(new ApplicationCatalog(1, 1, List.of(APP)));
+
+    byte[] pemBundle = loadFirstJdkCertPem();
+    String pemSha = sha256Hex(pemBundle);
+    AtomicBoolean sshEnabledFlag = new AtomicBoolean(false);
+    AtomicReference<Map<String, String>> envVarsRef =
+        new AtomicReference<>(Map.of("TRUSTSTORE", "/etc/ssl/certs/ca-certificates.crt"));
+    AtomicReference<String> lastRemoteCmd = new AtomicReference<>();
+
+    TruststoreService.Api api = new TruststoreService.Api() {
+      @Override
+      public CloudFoundryCatalogClient.SshEnabled fetchSshEnabled(String appGuid) {
+        return new CloudFoundryCatalogClient.SshEnabled(
+            sshEnabledFlag.get(), sshEnabledFlag.get() ? "" : "Disabled at the space level");
+      }
+
+      @Override
+      public CloudFoundryCatalogClient.SshInfo fetchSshInfo() {
+        return new CloudFoundryCatalogClient.SshInfo("ssh.sys.example", 2222, "fp", "ssh-proxy");
+      }
+
+      @Override
+      public String fetchWebProcessGuid(String appGuid) {
+        return "proc-web-1";
+      }
+
+      @Override
+      public String requestSshCode(String oauthClient) {
+        return "code-1";
+      }
+
+      @Override
+      public Map<String, String> fetchEnvironmentVariables(String appGuid) {
+        return envVarsRef.get();
+      }
+    };
+    TruststoreService.SshExecutor ssh = (target, cmds, max) -> {
+      lastRemoteCmd.set(cmds.get(0));
+      return List.of(
+          new TruststoreService.CommandOutput(0, pemBundle, false, ""),
+          new TruststoreService.CommandOutput(0,
+              (pemSha + "  /etc/ssl/certs/ca-certificates.crt\n").getBytes(StandardCharsets.UTF_8),
+              false, ""));
+    };
+    TruststoreService truststoreService = new TruststoreService(
+        api, ssh, temp.resolve("ts-jks"), true, s -> true);
+
+    List<ShellCommand> commands = ExplorerCommands.create(
+        catalogPage,
+        p -> new ApplicationCatalog(1, 1, List.of(APP)),
+        new EnvExportService(g -> Map.of(), temp.resolve("envs"), List.of(), Map.of(), false, t -> true),
+        "https://apps.example.com",
+        url -> {},
+        new KeystoreService(g -> Map.of(), "K", "P", temp.resolve("jks"), false, t -> true),
+        null, null, null, truststoreService, "prod", worker::add, dispatch::add);
+
+    ShellState state = new ShellState(catalogPage, commands, worker::add, dispatch::add);
+
+    // Suggestion list includes /truststore right after /keystore with no shortcut
+    type(state, "/");
+    assertEquals(List.of("export", "open", "keystore", "truststore", "refresh", "quit"),
+        state.suggestions().stream().map(ShellCommand::name).toList());
+    state.cancel();
+
+    // 1. Preflight failure shows error page; Enter returns to catalog
+    type(state, "/truststore");
+    state.confirm();
+    assertTrue(render(state).contains("Checking SSH access for billing-api..."));
+    worker.remove().run();
+    dispatch.remove().run();
+    String errScreen = render(state);
+    assertTrue(errScreen.contains("Truststore Error"), errScreen);
+    assertTrue(errScreen.contains("Disabled at the space level"), errScreen);
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    assertNull(state.page());
+    assertEquals(APP, state.selected(ApplicationCatalog.App.class));
+
+    // 2. Preflight success -> TruststorePathPage -> edit mode ('e'), bad path stays in edit mode,
+    //    Esc discards edit, '/' enters edit mode, valid path downloads -> TruststoreViewPage
+    sshEnabledFlag.set(true);
+    type(state, "/truststore");
+    state.confirm();
+    worker.remove().run();
+    dispatch.remove().run();
+    assertTrue(state.activePage() instanceof TruststorePathPage);
+    String pathScreen = render(state);
+    assertTrue(pathScreen.contains("billing-api"), pathScreen);
+    assertTrue(pathScreen.contains("ssh.sys.example:2222"), pathScreen);
+    assertTrue(pathScreen.contains("/etc/ssl/certs/ca-certificates.crt"), pathScreen);
+
+    // Press 'e' -> edit mode with pre-filled path
+    ShellView.handleKey(KeyEvent.ofChar('e'), state, () -> {});
+    TruststorePathPage pathPage = (TruststorePathPage) state.activePage();
+    assertTrue(pathPage.isEditing());
+    assertEquals("/etc/ssl/certs/ca-certificates.crt", pathPage.inputValue());
+    // Type an invalid character ';' and press Enter -> stays in edit mode with error
+    ShellView.handleKey(KeyEvent.ofChar(';'), state, () -> {});
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    assertTrue(pathPage.isEditing());
+    assertTrue(state.status().contains("Invalid path"), state.status());
+    // Esc discards edit and stays on path page
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
+    assertFalse(pathPage.isEditing());
+    assertTrue(state.activePage() instanceof TruststorePathPage);
+
+    // Typing '/' enters edit mode starting with '/'
+    ShellView.handleKey(KeyEvent.ofChar('/'), state, () -> {});
+    assertTrue(pathPage.isEditing());
+    assertEquals("/", pathPage.inputValue());
+    for (char c : "custom/ca.pem".toCharArray()) {
+      ShellView.handleKey(KeyEvent.ofChar(c), state, () -> {});
+    }
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    assertTrue(render(state).contains("Downloading truststore from billing-api..."));
+    worker.remove().run();
+    dispatch.remove().run();
+
+    assertEquals("cat '/custom/ca.pem'", lastRemoteCmd.get());
+    assertTrue(state.activePage() instanceof TruststoreViewPage);
+    String viewScreen = render(state);
+    assertTrue(viewScreen.contains("SHA-256 verified"), viewScreen);
+    assertTrue(viewScreen.contains("/custom/ca.pem"), viewScreen);
+    assertTrue(viewScreen.contains("1 certificate(s)"), viewScreen);
+    // Esc returns directly to catalog (path page was replaced)
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
+    assertNull(state.page());
+
+    // 3. Stale download result is dropped when user cancels mid-download
+    type(state, "/truststore");
+    state.confirm();
+    worker.remove().run();
+    dispatch.remove().run();
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    assertTrue(render(state).contains("Downloading truststore from billing-api..."));
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
+    assertNull(state.page());
+    worker.remove().run();
+    dispatch.remove().run();
+    assertNull(state.page());
+
+    // 4. When TRUSTSTORE env var is absent, TruststorePathPage prompts immediately;
+    //    Enter with empty input stays in prompt mode with error, Esc stops the flow,
+    //    and entering a valid path proceeds to download
+    envVarsRef.set(Map.of("APP_ENV", "prod"));
+    type(state, "/truststore");
+    state.confirm();
+    worker.remove().run();
+    dispatch.remove().run();
+    assertTrue(state.activePage() instanceof TruststorePathPage);
+    TruststorePathPage promptedPage = (TruststorePathPage) state.activePage();
+    assertTrue(promptedPage.isEditing());
+    assertEquals("", promptedPage.inputValue());
+    assertNull(promptedPage.remotePath());
+    assertTrue(render(state).contains("No valid TRUSTSTORE env variable was found"), render(state));
+
+    // Empty Enter cannot proceed
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    assertTrue(promptedPage.isEditing());
+    assertTrue(worker.isEmpty());
+    assertTrue(state.status().contains("Enter the absolute path"), state.status());
+
+    // Esc immediately cancels and returns to catalog
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
+    assertNull(state.page());
+    assertEquals("Truststore download cancelled.", state.status());
+
+    // Re-open without TRUSTSTORE, enter a valid path, and download succeeds
+    type(state, "/truststore");
+    state.confirm();
+    worker.remove().run();
+    dispatch.remove().run();
+    for (char c : "/var/certs/manual.pem".toCharArray()) {
+      ShellView.handleKey(KeyEvent.ofChar(c), state, () -> {});
+    }
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    worker.remove().run();
+    dispatch.remove().run();
+    assertEquals("cat '/var/certs/manual.pem'", lastRemoteCmd.get());
+    assertTrue(state.activePage() instanceof TruststoreViewPage);
+  }
+
+  @Test
+  void exportOffersTruststoreDownloadAndWritesItsLocalPathIntoTheEnvFile() throws Exception {
+    Queue<Runnable> worker = new ArrayDeque<>();
+    Queue<Runnable> dispatch = new ArrayDeque<>();
+    ApplicationCatalogPage catalogPage = new ApplicationCatalogPage();
+    catalogPage.loaded(new ApplicationCatalog(1, 1, List.of(APP)));
+
+    byte[] pemBundle = loadFirstJdkCertPem();
+    String pemSha = sha256Hex(pemBundle);
+    AtomicBoolean sshEnabled = new AtomicBoolean(true);
+    List<String> clipboardCopies = new ArrayList<>();
+
+    EnvExportService envService = new EnvExportService(
+        guid -> {
+          Map<String, String> vars = new LinkedHashMap<>();
+          vars.put("SECRET_TOKEN", "do-not-leak-value");
+          vars.put("TRUSTSTORE", "/etc/ssl/certs/ca-certificates.crt");
+          return vars;
+        },
+        temp.resolve("exp-envs"),
+        List.of("TRUSTSTORE"),
+        Map.of(),
+        true,
+        text -> {
+          clipboardCopies.add(text);
+          return true;
+        });
+    TruststoreService.Api api = new TruststoreService.Api() {
+      @Override
+      public CloudFoundryCatalogClient.SshEnabled fetchSshEnabled(String appGuid) {
+        return new CloudFoundryCatalogClient.SshEnabled(
+            sshEnabled.get(), sshEnabled.get() ? "" : "Disabled at the app level");
+      }
+
+      @Override
+      public CloudFoundryCatalogClient.SshInfo fetchSshInfo() {
+        return new CloudFoundryCatalogClient.SshInfo("ssh.example", 2222, "fp", "ssh-proxy");
+      }
+
+      @Override
+      public String fetchWebProcessGuid(String appGuid) {
+        return "proc-1";
+      }
+
+      @Override
+      public String requestSshCode(String oauthClient) {
+        return "code-1";
+      }
+
+      @Override
+      public Map<String, String> fetchEnvironmentVariables(String appGuid) {
+        throw new AssertionError("Should reuse prepared env vars during /export");
+      }
+    };
+    TruststoreService.SshExecutor ssh = (target, cmds, max) -> List.of(
+        new TruststoreService.CommandOutput(0, pemBundle, false, ""),
+        new TruststoreService.CommandOutput(0,
+            (pemSha + "  /etc/ssl/certs/ca-certificates.crt\n").getBytes(StandardCharsets.UTF_8),
+            false, ""));
+    Path jksDir = temp.resolve("exp-jks");
+    TruststoreService truststoreService = new TruststoreService(
+        api, ssh, jksDir, true, text -> {
+          clipboardCopies.add(text);
+          return true;
+        });
+
+    List<ShellCommand> commands = ExplorerCommands.create(
+        catalogPage,
+        p -> new ApplicationCatalog(1, 1, List.of(APP)),
+        envService,
+        "https://apps.example.com",
+        url -> {},
+        new KeystoreService(g -> Map.of(), "K", "P", temp.resolve("ks"), false, t -> true),
+        null, null, null, truststoreService, "prod", worker::add, dispatch::add);
+    ShellState state = new ShellState(catalogPage, commands, worker::add, dispatch::add);
+
+    // 1. Answer 'n' first: writes .env without TRUSTSTORE and creates no jks/ dir
+    type(state, "/export");
+    state.confirm();
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    worker.remove().run();
+    dispatch.remove().run();
+    assertTrue(state.activePage() instanceof ExportTruststorePage);
+    String promptScreen = render(state);
+    assertTrue(promptScreen.contains("Export Truststore"), promptScreen);
+    assertTrue(promptScreen.contains("/etc/ssl/certs/ca-certificates.crt"), promptScreen);
+    assertFalse(promptScreen.contains("do-not-leak-value"), promptScreen);
+
+    ShellView.handleKey(KeyEvent.ofChar('n'), state, () -> {});
+    worker.remove().run();
+    dispatch.remove().run();
+    assertTrue(state.activePage() instanceof EnvExportPage);
+    String skippedScreen = render(state);
+    assertTrue(skippedScreen.contains("Download skipped; TRUSTSTORE was not exported."), skippedScreen);
+    assertFalse(skippedScreen.contains("do-not-leak-value"), skippedScreen);
+    assertFalse(java.nio.file.Files.exists(jksDir));
+    String skippedEnv = java.nio.file.Files.readString(Path.of(clipboardCopies.get(0)));
+    assertTrue(skippedEnv.contains("SECRET_TOKEN='do-not-leak-value'"));
+    assertFalse(skippedEnv.contains("TRUSTSTORE="));
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
+    assertNull(state.page());
+
+    // 2. Answer 'y': downloads truststore, writes local path into .env, clipboard ends with .env
+    clipboardCopies.clear();
+    type(state, "/export");
+    state.confirm();
+    ShellView.handleKey(KeyEvent.ofChar('r'), state, () -> {});
+    worker.remove().run();
+    dispatch.remove().run();
+    assertTrue(state.activePage() instanceof ExportTruststorePage);
+    ShellView.handleKey(KeyEvent.ofChar('y'), state, () -> {});
+    assertTrue(render(state).contains("Downloading truststore and exporting billing-api..."));
+    worker.remove().run();
+    dispatch.remove().run();
+    assertTrue(state.activePage() instanceof EnvExportPage);
+    assertEquals(2, clipboardCopies.size());
+    String savedTruststore = clipboardCopies.get(0);
+    String savedEnv = clipboardCopies.get(1);
+    assertTrue(savedTruststore.endsWith("ca-certificates.crt"), savedTruststore);
+    assertTrue(savedEnv.endsWith(".env"), savedEnv);
+    assertTrue(java.nio.file.Files.exists(Path.of(savedTruststore)));
+    String envContent = java.nio.file.Files.readString(Path.of(savedEnv));
+    assertEquals(
+        "SECRET_TOKEN='do-not-leak-value'\n"
+            + "TRUSTSTORE='" + savedTruststore + "'\n",
+        envContent);
+    String downloadedScreen = render(state);
+    assertTrue(downloadedScreen.contains("Truststore:"), downloadedScreen);
+    assertFalse(downloadedScreen.contains("do-not-leak-value"), downloadedScreen);
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
+    assertNull(state.page());
+
+    // 3. SSH disabled still exports .env and shows "Truststore not downloaded:"
+    sshEnabled.set(false);
+    type(state, "/export");
+    state.confirm();
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    worker.remove().run();
+    dispatch.remove().run();
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    worker.remove().run();
+    dispatch.remove().run();
+    assertTrue(state.activePage() instanceof EnvExportPage);
+    String failedTsScreen = render(state);
+    assertTrue(failedTsScreen.contains("Truststore not downloaded:"), failedTsScreen);
+    assertTrue(failedTsScreen.contains("Disabled at the app level"), failedTsScreen);
+    assertFalse(failedTsScreen.contains("do-not-leak-value"), failedTsScreen);
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
+    assertNull(state.page());
+
+    // 4. Esc on ExportTruststorePage cancels without writing anything
+    long envCountBefore = java.nio.file.Files.list(temp.resolve("exp-envs")).count();
+    type(state, "/export");
+    state.confirm();
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    worker.remove().run();
+    dispatch.remove().run();
+    assertTrue(state.activePage() instanceof ExportTruststorePage);
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
+    assertNull(state.page());
+    assertEquals("Export cancelled.", state.status());
+    assertEquals(envCountBefore, java.nio.file.Files.list(temp.resolve("exp-envs")).count());
+  }
+
+  @Test
+  void exportWithoutTruststoreVariableSkipsThePrompt() {
+    ApplicationCatalogPage catalogPage = new ApplicationCatalogPage();
+    catalogPage.loaded(new ApplicationCatalog(1, 1, List.of(APP)));
+
+    TruststoreService.Api untouchedApi = new TruststoreService.Api() {
+      @Override public CloudFoundryCatalogClient.SshEnabled fetchSshEnabled(String g) {
+        throw new AssertionError("Should not touch SSH API");
+      }
+      @Override public CloudFoundryCatalogClient.SshInfo fetchSshInfo() {
+        throw new AssertionError("Should not touch SSH API");
+      }
+      @Override public String fetchWebProcessGuid(String g) {
+        throw new AssertionError("Should not touch SSH API");
+      }
+      @Override public String requestSshCode(String c) {
+        throw new AssertionError("Should not touch SSH API");
+      }
+      @Override public Map<String, String> fetchEnvironmentVariables(String g) {
+        throw new AssertionError("Should not touch SSH API");
+      }
+    };
+    TruststoreService.SshExecutor untouchedSsh = (t, cmds, m) -> {
+      throw new AssertionError("Should not touch SSH executor");
+    };
+    TruststoreService truststoreService = new TruststoreService(
+        untouchedApi, untouchedSsh, temp.resolve("no-ts-jks"), false, s -> true);
+    AtomicReference<Map<String, String>> envVars =
+        new AtomicReference<>(Map.of("APP_ENV", "prod"));
+    EnvExportService envService = new EnvExportService(
+        g -> envVars.get(), temp.resolve("no-ts-envs"),
+        List.of("TRUSTSTORE"), Map.of(), false, s -> true);
+
+    List<ShellCommand> commands = ExplorerCommands.create(
+        catalogPage,
+        p -> new ApplicationCatalog(1, 1, List.of(APP)),
+        envService,
+        "https://apps.example.com",
+        url -> {},
+        new KeystoreService(g -> Map.of(), "K", "P", temp.resolve("ks"), false, t -> true),
+        null, null, null, truststoreService, "prod", Runnable::run, Runnable::run);
+    ShellState state = new ShellState(catalogPage, commands, Runnable::run, Runnable::run);
+
+    // 1. Absent TRUSTSTORE skips the prompt
+    type(state, "/export");
+    state.confirm();
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    assertTrue(state.activePage() instanceof EnvExportPage);
+    assertFalse(render(state).contains("Truststore:"));
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ESCAPE), state, () -> {});
+
+    // 2. Non-path TRUSTSTORE value also skips the prompt (no hardcoded default fallback)
+    envVars.set(Map.of("APP_ENV", "prod", "TRUSTSTORE", "MIIBpDCCAQ2gAwIBAgIJAMvkKTI=="));
+    type(state, "/export");
+    state.confirm();
+    ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
+    assertTrue(state.activePage() instanceof EnvExportPage);
+    assertFalse(render(state).contains("Truststore:"));
+  }
+
+  private static byte[] loadFirstJdkCertPem() throws Exception {
+    Path cacerts = Path.of(System.getProperty("java.home"), "lib", "security", "cacerts");
+    java.security.KeyStore ks = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType());
+    try (java.io.InputStream in = java.nio.file.Files.newInputStream(cacerts)) {
+      ks.load(in, "changeit".toCharArray());
+    }
+    Base64.Encoder mime = Base64.getMimeEncoder(64, new byte[] {'\n'});
+    for (String alias : java.util.Collections.list(ks.aliases())) {
+      java.security.cert.Certificate cert = ks.getCertificate(alias);
+      if (cert instanceof java.security.cert.X509Certificate x509) {
+        return ("-----BEGIN CERTIFICATE-----\n"
+            + mime.encodeToString(x509.getEncoded())
+            + "\n-----END CERTIFICATE-----\n").getBytes(StandardCharsets.UTF_8);
+      }
+    }
+    throw new IllegalStateException("No X.509 certificates in JDK cacerts");
+  }
+
+  private static String sha256Hex(byte[] bytes) throws Exception {
+    byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes);
+    StringBuilder sb = new StringBuilder(digest.length * 2);
+    for (byte b : digest) {
+      sb.append(Character.forDigit((b >>> 4) & 0xF, 16));
+      sb.append(Character.forDigit(b & 0xF, 16));
+    }
+    return sb.toString();
+  }
+
   private static void type(ShellState state, String input) {
     input.codePoints().forEach(state::type);
   }
 
   private static String render(ShellState state) {
-    Rect area = new Rect(0, 0, 120, 28);
+    Rect area = new Rect(0, 0, 160, 28);
     Buffer buffer = Buffer.empty(area);
     ShellView.render(state, () -> {})
         .render(Frame.forTesting(buffer), area, DefaultRenderContext.createEmpty());

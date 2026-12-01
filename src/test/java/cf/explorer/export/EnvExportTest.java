@@ -242,4 +242,72 @@ class EnvExportTest {
     assertTrue(normalizedContent.contains("dup.key-a='a'"));
     assertTrue(normalizedContent.contains("dup.keya='b'"));
   }
+
+  @Test
+  void overridesReplaceExcludedKeyWithSingleQuotingSkippingPostProcessorsAndIgnoreAbsentKeys()
+      throws Exception {
+    var app = new ApplicationCatalog.App("g1", "billing-api", "STARTED", "s1", "dev", "o1", "org",
+        "2024-01-01", "2024-01-02");
+    Map<String, String> vars = new LinkedHashMap<>();
+    vars.put("APP_ENV", "prod");
+    vars.put("TRUSTSTORE", "/etc/ssl/certs/ca-certificates.crt");
+    vars.put("SPRING_APPLICATION_JSON", "{\"a\":1}");
+
+    String windowsLocalPath = "C:\\Users\\o'connor\\.cf-explorer\\jks\\ca.crt";
+    EnvFileWriter.WriteResult result = EnvFileWriter.write(
+        app,
+        vars,
+        List.of("TRUSTSTORE"),
+        Map.of("TRUSTSTORE", EnvProcessor.JSON, "SPRING_APPLICATION_JSON", EnvProcessor.JSON),
+        temp.resolve("override-envs"),
+        EnvKeyNormalizer.Mode.RAW,
+        LocalDateTime.of(2026, 6, 1, 10, 0, 0),
+        Map.of("TRUSTSTORE", windowsLocalPath, "ABSENT_KEY", "should-be-ignored"));
+
+    assertEquals(3, result.writtenCount());
+    assertTrue(result.excludedKeys().isEmpty());
+    assertEquals(List.of("SPRING_APPLICATION_JSON"), result.postProcessedKeys());
+    String content = Files.readString(result.path());
+    assertEquals(
+        "APP_ENV='prod'\n"
+            + "SPRING_APPLICATION_JSON='{\"a\":1}'\n"
+            + "TRUSTSTORE='C:\\Users\\o'\\''connor\\.cf-explorer\\jks\\ca.crt'\n",
+        content);
+    assertFalse(content.contains("ABSENT_KEY"));
+  }
+
+  @Test
+  void preparedDetectsTruststoreCaseInsensitivelySortedFirstAndExposesRemotePath()
+      throws Exception {
+    var app = new ApplicationCatalog.App("g1", "billing-api", "STARTED", "s1", "dev", "o1", "org",
+        "2024-01-01", "2024-01-02");
+
+    EnvExportService bothSvc = new EnvExportService(
+        g -> Map.of("truststore", "/lower/path.crt", "TRUSTSTORE", "/upper/path.crt"),
+        temp.resolve("p1"), List.of("TRUSTSTORE"), Map.of(), false, t -> true);
+    EnvExportService.Prepared both = bothSvc.prepare(app, EnvKeyNormalizer.Mode.RAW);
+    assertEquals("TRUSTSTORE", both.truststoreKey().orElseThrow());
+    assertEquals("/upper/path.crt", both.truststoreRemotePath().orElseThrow());
+
+    EnvExportService lowerSvc = new EnvExportService(
+        g -> Map.of("truststore", "  /custom/ca.pem  "),
+        temp.resolve("p2"), List.of("TRUSTSTORE"), Map.of(), false, t -> true);
+    EnvExportService.Prepared lower = lowerSvc.prepare(app, EnvKeyNormalizer.Mode.RAW);
+    assertEquals("truststore", lower.truststoreKey().orElseThrow());
+    assertEquals("/custom/ca.pem", lower.truststoreRemotePath().orElseThrow());
+
+    EnvExportService blankSvc = new EnvExportService(
+        g -> Map.of("TRUSTSTORE", "   "),
+        temp.resolve("p3"), List.of("TRUSTSTORE"), Map.of(), false, t -> true);
+    EnvExportService.Prepared blank = blankSvc.prepare(app, EnvKeyNormalizer.Mode.RAW);
+    assertEquals("TRUSTSTORE", blank.truststoreKey().orElseThrow());
+    assertTrue(blank.truststoreRemotePath().isEmpty());
+
+    EnvExportService absentSvc = new EnvExportService(
+        g -> Map.of("APP_ENV", "prod"),
+        temp.resolve("p4"), List.of("TRUSTSTORE"), Map.of(), false, t -> true);
+    EnvExportService.Prepared absent = absentSvc.prepare(app, EnvKeyNormalizer.Mode.RAW);
+    assertTrue(absent.truststoreKey().isEmpty());
+    assertTrue(absent.truststoreRemotePath().isEmpty());
+  }
 }

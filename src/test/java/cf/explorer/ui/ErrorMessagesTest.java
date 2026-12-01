@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import cf.explorer.catalog.CloudFoundryException;
+import cf.explorer.truststore.TruststoreService;
 import java.io.IOException;
 import java.net.ConnectException;
 import java.net.UnknownHostException;
@@ -18,6 +19,8 @@ class ErrorMessagesTest {
   void explainsKnownFailuresWithoutEchoingArbitraryMessages() {
     assertEquals("UAA rejected", ErrorMessages.describe(
         new CompletionException(new CloudFoundryException("UAA rejected"))));
+    assertEquals("SSH is disabled", ErrorMessages.describe(
+        new TruststoreService.SafeTruststoreException("SSH is disabled")));
     assertTrue(ErrorMessages.describe(new SSLHandshakeException("cert"))
         .contains("--skip-ssl-validation"));
     assertTrue(ErrorMessages.describe(new UnknownHostException("api.secret.example"))

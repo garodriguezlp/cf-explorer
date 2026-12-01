@@ -64,6 +64,11 @@ public final class EnvExportPage implements ShellPage {
       summary.add(text(" Processed:    " + String.join(", ", result.postProcessedKeys()))
           .fg(Color.LIGHT_CYAN));
     }
+    if (result.truststorePath() != null && !result.truststorePath().isBlank()) {
+      summary.add(text(" Truststore:   " + result.truststorePath()).fg(Color.LIGHT_GREEN));
+    } else if (result.truststoreNote() != null && !result.truststoreNote().isBlank()) {
+      summary.add(text(" Truststore:   " + result.truststoreNote()).fg(Color.LIGHT_YELLOW));
+    }
     summary.add(clipboardLine(result));
 
     if (detailRows.isEmpty()) {

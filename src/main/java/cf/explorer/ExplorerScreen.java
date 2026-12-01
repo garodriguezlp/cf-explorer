@@ -14,6 +14,8 @@ import cf.explorer.keystore.KeystoreService;
 import cf.explorer.lifecycle.AppDeletionService;
 import cf.explorer.lifecycle.AppLifecycleService;
 import cf.explorer.model.ShellState;
+import cf.explorer.truststore.AppSshClient;
+import cf.explorer.truststore.TruststoreService;
 import cf.explorer.ui.ApplicationCatalogPage;
 import cf.explorer.ui.ShellView;
 import dev.tamboui.toolkit.app.ToolkitApp;
@@ -54,6 +56,12 @@ final class ExplorerScreen extends ToolkitApp {
         client::fetchEnvironmentVariables, client::patchEnvironmentVariables);
     AppDeletionService deletionService = new AppDeletionService(
         client, catalogService::removeCachedApp);
+    TruststoreService truststoreService = new TruststoreService(
+        TruststoreService.Api.fromClient(client),
+        new AppSshClient(config.skipSslValidation()),
+        config.jksDir(),
+        config.copyToClipboard(),
+        clipboard);
     Executor worker = ForkJoinPool.commonPool();
     Consumer<Runnable> dispatch = action -> runner().runOnRenderThread(action);
     this.state = new ShellState(
@@ -68,6 +76,7 @@ final class ExplorerScreen extends ToolkitApp {
             lifecycleService,
             envEditorService,
             deletionService,
+            truststoreService,
             config.env(),
             worker,
             dispatch),

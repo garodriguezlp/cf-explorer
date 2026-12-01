@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -97,6 +98,28 @@ public final class CloudFoundryCatalogClient {
     }
   }
 
+  /** App SSH proxy endpoint advertised by Cloud Foundry root ({@code GET /}) or {@code /v2/info}. */
+  public record SshInfo(String host, int port, String hostKeyFingerprint, String oauthClient) {
+    public SshInfo {
+      Objects.requireNonNull(host);
+      if (host.isBlank()) {
+        throw new IllegalArgumentException("SSH host must not be blank");
+      }
+      if (port < 1 || port > 65535) {
+        throw new IllegalArgumentException("SSH port out of range: " + port);
+      }
+      hostKeyFingerprint = hostKeyFingerprint != null && !hostKeyFingerprint.isBlank()
+          ? hostKeyFingerprint.strip() : null;
+      Objects.requireNonNull(oauthClient);
+      if (oauthClient.isBlank()) {
+        throw new IllegalArgumentException("SSH OAuth client must not be blank");
+      }
+    }
+  }
+
+  /** Response from {@code GET /v3/apps/:guid/ssh_enabled}. */
+  public record SshEnabled(boolean enabled, String reason) {}
+
   public CloudFoundryCatalogClient(String uaaUrl, String apiUrl, String username, String password) {
     this(uaaUrl, apiUrl, username, password, false);
   }
@@ -112,7 +135,9 @@ public final class CloudFoundryCatalogClient {
     this.apiUrl = Objects.requireNonNull(apiUrl);
     this.username = Objects.requireNonNull(username);
     this.password = Objects.requireNonNull(password);
-    HttpClient.Builder builder = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+    HttpClient.Builder builder = HttpClient.newBuilder()
+        .version(HttpClient.Version.HTTP_1_1)
+        .followRedirects(HttpClient.Redirect.NEVER)
         .connectTimeout(Duration.ofSeconds(15));
     if (skipSslValidation) {
       // The JDK client reads this flag once, when its first instance is created.
@@ -345,6 +370,255 @@ public final class CloudFoundryCatalogClient {
     return new JobResult(required(response, "guid"), required(response, "state"), errorTitle);
   }
 
+  /**
+   * Discovers the foundation's app SSH proxy endpoint from the CF API root ({@code GET /}),
+   * falling back to {@code GET /v2/info} when {@code links.app_ssh} is absent.
+   */
+  public SshInfo fetchSshInfo() throws IOException, InterruptedException {
+    HttpResponse<String> rootResp =
+        sendAuthorized("GET", "/", null, "Fetch app SSH info");
+    int rootStatus = rootResp.statusCode();
+    boolean rootHrefPresent = false;
+    boolean rootClientPresent = false;
+    if (rootStatus >= 200 && rootStatus < 300) {
+      JsonNode root = parseJsonResponse(rootResp, "Fetch app SSH info");
+      JsonNode appSsh = root.path("links").path("app_ssh");
+      String href = optionalNonBlank(appSsh, "href");
+      JsonNode meta = appSsh.path("meta");
+      String oauthClient = optionalNonBlank(meta, "oauth_client");
+      rootHrefPresent = href != null;
+      rootClientPresent = oauthClient != null;
+      if (href != null && oauthClient != null) {
+        String fingerprint = optionalNonBlank(meta, "host_key_fingerprint");
+        SshInfo info = parseSshEndpoint(href, fingerprint, oauthClient);
+        LOG.info("Discovered app SSH proxy from GET /: endpoint={}:{} oauthClient={} "
+            + "fingerprintPresent={}",
+            info.host(), info.port(), info.oauthClient(), info.hostKeyFingerprint() != null);
+        LOG.debug("App SSH proxy metadata from GET /: rawHref='{}' fingerprint='{}'",
+            href, fingerprint);
+        return info;
+      }
+    } else if (rootStatus != 404) {
+      checkStatus(rootResp, "Fetch app SSH info");
+    }
+
+    LOG.info("GET / did not advertise usable links.app_ssh (status={}, hrefPresent={}, "
+        + "oauthClientPresent={}); falling back to GET /v2/info",
+        rootStatus, rootHrefPresent, rootClientPresent);
+
+    HttpResponse<String> infoResp =
+        sendAuthorized("GET", "/v2/info", null, "Fetch app SSH info");
+    if (infoResp.statusCode() == 404) {
+      LOG.warn("App SSH discovery failed: GET / lacked links.app_ssh and GET /v2/info returned 404");
+      throw new CloudFoundryException(
+          "SSH is not available: the foundation does not advertise an app SSH endpoint.");
+    }
+    JsonNode info = parseJsonResponse(infoResp, "Fetch app SSH info");
+    String href = optionalNonBlank(info, "app_ssh_endpoint");
+    String oauthClient = optionalNonBlank(info, "app_ssh_oauth_client");
+    if (href == null || oauthClient == null) {
+      LOG.warn("App SSH discovery failed on GET /v2/info: app_ssh_endpointPresent={} "
+          + "app_ssh_oauth_clientPresent={}", href != null, oauthClient != null);
+      throw new CloudFoundryException(
+          "SSH is not available: the foundation does not advertise an app SSH endpoint.");
+    }
+    String fingerprint = optionalNonBlank(info, "app_ssh_host_key_fingerprint");
+    SshInfo parsed = parseSshEndpoint(href, fingerprint, oauthClient);
+    LOG.info("Discovered app SSH proxy from GET /v2/info: endpoint={}:{} oauthClient={} "
+        + "fingerprintPresent={}",
+        parsed.host(), parsed.port(), parsed.oauthClient(), parsed.hostKeyFingerprint() != null);
+    LOG.debug("App SSH proxy metadata from GET /v2/info: rawHref='{}' fingerprint='{}'",
+        href, fingerprint);
+    return parsed;
+  }
+
+  /** Queries {@code GET /v3/apps/:guid/ssh_enabled}. */
+  public SshEnabled fetchSshEnabled(String appGuid) throws IOException, InterruptedException {
+    String encodedGuid = encodeRequiredGuid(appGuid, "App GUID");
+    JsonNode response = sendAuthorizedJson(
+        "GET", "/v3/apps/" + encodedGuid + "/ssh_enabled", null, "Check app SSH status");
+    JsonNode enabledNode = response.get("enabled");
+    if (enabledNode == null || !enabledNode.isBoolean()) {
+      LOG.warn("Invalid /v3/apps/{}/ssh_enabled response: 'enabled' is not a boolean", appGuid);
+      throw new CloudFoundryException("Invalid API response field: enabled");
+    }
+    boolean enabled = enabledNode.asBoolean();
+    String reason = optional(response, "reason");
+    LOG.info("Checked app SSH status for {}: enabled={} reasonPresent={}",
+        appGuid, enabled, reason != null && !reason.isBlank());
+    if (reason != null && !reason.isBlank()) {
+      LOG.debug("App SSH status reason for {}: {}", appGuid, reason);
+    }
+    return new SshEnabled(enabled, reason);
+  }
+
+  /** Queries {@code GET /v3/apps/:guid/processes/web} and returns the process GUID. */
+  public String fetchWebProcessGuid(String appGuid) throws IOException, InterruptedException {
+    String encodedGuid = encodeRequiredGuid(appGuid, "App GUID");
+    JsonNode response = sendAuthorizedJson(
+        "GET", "/v3/apps/" + encodedGuid + "/processes/web", null, "Fetch app web process");
+    String processGuid = required(response, "guid");
+    LOG.info("Resolved web process for app {}: processGuid={}", appGuid, processGuid);
+    return processGuid;
+  }
+
+  /**
+   * Requests a single-use SSH authorization code from UAA via
+   * {@code GET /oauth/authorize?response_type=code&client_id=<oauthClient>}.
+   */
+  public String requestSshCode(String oauthClient) throws IOException, InterruptedException {
+    Objects.requireNonNull(oauthClient);
+    if (oauthClient.isBlank()) {
+      throw new IllegalArgumentException("SSH OAuth client must not be blank");
+    }
+    String path = "/oauth/authorize?response_type=code&client_id=" + encode(oauthClient);
+    HttpResponse<String> response = sendAuthorizedTo(
+        uaaUrl, "GET", path, null, "Request SSH one-time code");
+    int status = response.statusCode();
+    if (status == 302) {
+      String location = response.headers().firstValue("Location").orElse(null);
+      String code = extractCodeFromLocation(location);
+      if (code == null || code.isBlank()) {
+        LOG.warn("UAA returned HTTP 302 without an SSH code for client={}: {}",
+            oauthClient, summarizeLocationForLog(location));
+        throw new CloudFoundryException("UAA did not issue an SSH one-time code.");
+      }
+      LOG.info("UAA issued SSH one-time code for client={} (HTTP 302, codeLength={})",
+          oauthClient, code.length());
+      return code;
+    }
+    if (status >= 200 && status < 300) {
+      String contentType = response.headers().firstValue("Content-Type").orElse("-");
+      LOG.warn("UAA returned HTTP {} (contentType={}) instead of 302 redirect when requesting "
+          + "SSH one-time code for client={}", status, contentType, oauthClient);
+      throw new CloudFoundryException(
+          "UAA did not issue an SSH one-time code (HTTP " + status + ").");
+    }
+    checkStatus(response, "Request SSH one-time code");
+    LOG.warn("UAA returned unexpected HTTP {} when requesting SSH one-time code for client={}",
+        status, oauthClient);
+    throw new CloudFoundryException(
+        "UAA did not issue an SSH one-time code (HTTP " + status + ").");
+  }
+
+  static SshInfo parseSshEndpoint(String rawEndpoint, String fingerprint, String oauthClient)
+      throws CloudFoundryException {
+    if (rawEndpoint == null) {
+      throw new CloudFoundryException("Invalid app SSH endpoint advertised by the foundation.");
+    }
+    String trimmed = rawEndpoint.strip();
+    if (trimmed.regionMatches(true, 0, "ssh://", 0, "ssh://".length())) {
+      trimmed = trimmed.substring("ssh://".length());
+    }
+    String host;
+    int port = 2222;
+    if (trimmed.startsWith("[")) {
+      int close = trimmed.indexOf(']');
+      if (close <= 1) {
+        throw new CloudFoundryException("Invalid app SSH endpoint advertised by the foundation.");
+      }
+      host = trimmed.substring(1, close);
+      String rest = trimmed.substring(close + 1);
+      if (!rest.isEmpty()) {
+        if (!rest.startsWith(":")) {
+          throw new CloudFoundryException("Invalid app SSH endpoint advertised by the foundation.");
+        }
+        port = parseSshPort(rest.substring(1));
+      }
+    } else {
+      int lastColon = trimmed.lastIndexOf(':');
+      if (lastColon >= 0) {
+        host = trimmed.substring(0, lastColon);
+        port = parseSshPort(trimmed.substring(lastColon + 1));
+      } else {
+        host = trimmed;
+      }
+    }
+    if (host.isBlank() || host.indexOf('/') >= 0 || host.chars().anyMatch(Character::isWhitespace)) {
+      LOG.warn("Rejected invalid app SSH endpoint advertised by foundation: '{}'", rawEndpoint);
+      throw new CloudFoundryException("Invalid app SSH endpoint advertised by the foundation.");
+    }
+    return new SshInfo(host, port, fingerprint, oauthClient);
+  }
+
+  private static String summarizeLocationForLog(String location) {
+    if (location == null || location.isBlank()) {
+      return "locationPresent=false";
+    }
+    try {
+      URI parsed = URI.create(location);
+      List<String> keys = new ArrayList<>();
+      String oauthError = null;
+      String rawQuery = parsed.getRawQuery();
+      if (rawQuery != null && !rawQuery.isEmpty()) {
+        for (String pair : rawQuery.split("&")) {
+          int eq = pair.indexOf('=');
+          String key = eq >= 0 ? pair.substring(0, eq) : pair;
+          if (!key.isEmpty()) {
+            keys.add(key);
+          }
+          if ("error".equals(key) && eq > 0) {
+            oauthError = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+          }
+        }
+      }
+      return "locationPresent=true host=" + Objects.toString(parsed.getHost(), "-")
+          + " path=" + Objects.toString(parsed.getPath(), "-")
+          + " queryKeys=" + keys
+          + (oauthError != null ? " oauthError=" + oauthError : "");
+    } catch (IllegalArgumentException ex) {
+      return "locationPresent=true (unparsable URI, len=" + location.length() + ")";
+    }
+  }
+
+  private static int parseSshPort(String portText) throws CloudFoundryException {
+    if (portText.isEmpty()) {
+      throw new CloudFoundryException("Invalid app SSH endpoint advertised by the foundation.");
+    }
+    int port;
+    try {
+      port = Integer.parseInt(portText);
+    } catch (NumberFormatException ex) {
+      throw new CloudFoundryException("Invalid app SSH endpoint advertised by the foundation.", ex);
+    }
+    if (port < 1 || port > 65535) {
+      throw new CloudFoundryException("Invalid app SSH endpoint advertised by the foundation.");
+    }
+    return port;
+  }
+
+  static String extractCodeFromLocation(String location) {
+    if (location == null || location.isBlank()) {
+      return null;
+    }
+    String query;
+    try {
+      query = URI.create(location).getRawQuery();
+    } catch (IllegalArgumentException ex) {
+      int q = location.indexOf('?');
+      if (q < 0) {
+        return null;
+      }
+      int hash = location.indexOf('#', q + 1);
+      query = hash >= 0 ? location.substring(q + 1, hash) : location.substring(q + 1);
+    }
+    if (query == null || query.isEmpty()) {
+      return null;
+    }
+    for (String pair : query.split("&")) {
+      int eq = pair.indexOf('=');
+      if (eq > 0 && "code".equals(pair.substring(0, eq))) {
+        try {
+          String decoded = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+          return decoded.isBlank() ? null : decoded;
+        } catch (IllegalArgumentException ex) {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
   static String jobGuid(String location) {
     if (location == null) {
       return null;
@@ -437,14 +711,19 @@ public final class CloudFoundryCatalogClient {
 
   private HttpResponse<String> sendAuthorized(String method, String path, String jsonBody,
       String operation) throws IOException, InterruptedException {
+    return sendAuthorizedTo(apiUrl, method, path, jsonBody, operation);
+  }
+
+  private HttpResponse<String> sendAuthorizedTo(String baseUrl, String method, String path,
+      String jsonBody, String operation) throws IOException, InterruptedException {
     String token = accessToken(false);
     HttpResponse<String> response = http.send(
-        authorizedRequest(method, path, jsonBody, token), jsonBody, operation);
+        authorizedRequest(baseUrl, method, path, jsonBody, token), jsonBody, operation);
     if (response.statusCode() == 401) {
       LOG.info("Received HTTP 401 on {} {}; refreshing UAA token and retrying", method, path);
       String refreshed = accessToken(true);
       response = http.send(
-          authorizedRequest(method, path, jsonBody, refreshed), jsonBody, operation);
+          authorizedRequest(baseUrl, method, path, jsonBody, refreshed), jsonBody, operation);
     }
     return response;
   }
@@ -486,7 +765,12 @@ public final class CloudFoundryCatalogClient {
   }
 
   private HttpRequest authorizedRequest(String method, String path, String jsonBody, String token) {
-    HttpRequest.Builder builder = HttpRequest.newBuilder(uri(apiUrl, path))
+    return authorizedRequest(apiUrl, method, path, jsonBody, token);
+  }
+
+  private HttpRequest authorizedRequest(String baseUrl, String method, String path, String jsonBody,
+      String token) {
+    HttpRequest.Builder builder = HttpRequest.newBuilder(uri(baseUrl, path))
         .timeout(Duration.ofSeconds(30))
         .header("Authorization", "Bearer " + token);
     if ("GET".equals(method)) {
@@ -549,6 +833,11 @@ public final class CloudFoundryCatalogClient {
 
   private static String optional(JsonNode node, String field) {
     return node.path(field).isTextual() ? node.path(field).asText() : null;
+  }
+
+  private static String optionalNonBlank(JsonNode node, String field) {
+    String value = optional(node, field);
+    return value != null && !value.isBlank() ? value.strip() : null;
   }
 
   private static URI uri(String base, String path) {

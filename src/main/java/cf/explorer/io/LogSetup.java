@@ -2,6 +2,7 @@ package cf.explorer.io;
 
 import cf.explorer.catalog.CloudFoundryException;
 import cf.explorer.keystore.KeystoreService;
+import cf.explorer.truststore.TruststoreService;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
@@ -41,8 +42,13 @@ public final class LogSetup {
   private static final DateTimeFormatter TIMESTAMP =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS").withZone(ZoneId.systemDefault());
 
-  /** Strong reference so {@link LogManager} does not garbage-collect the configured package level. */
+  /** Strong references so {@link LogManager} does not garbage-collect configured levels. */
   private static final Logger APP_LOGGER = Logger.getLogger("cf.explorer");
+  private static final Logger SSHD_LOGGER = Logger.getLogger("org.apache.sshd");
+  private static final Logger UNCAUGHT_LOGGER = Logger.getLogger("cf.explorer.uncaught");
+
+  private static boolean uncaughtHandlerInstalled;
+  private static Thread.UncaughtExceptionHandler previousUncaughtHandler;
 
   private LogSetup() {}
 
@@ -63,6 +69,7 @@ public final class LogSetup {
     }
     root.setLevel(Level.INFO);
     APP_LOGGER.setLevel(debug ? Level.FINE : Level.INFO);
+    SSHD_LOGGER.setLevel(debug ? Level.INFO : Level.WARNING);
     try {
       Files.createDirectories(dir);
       FileHandler file = new FileHandler(
@@ -74,10 +81,26 @@ public final class LogSetup {
     } catch (IOException | RuntimeException ex) {
       // Logging is diagnostic only; never block the UI because the log file is unavailable.
     }
+    synchronized (LogSetup.class) {
+      if (!uncaughtHandlerInstalled) {
+        previousUncaughtHandler = Thread.getDefaultUncaughtExceptionHandler();
+        uncaughtHandlerInstalled = true;
+      }
+      Thread.setDefaultUncaughtExceptionHandler((thread, throwable) ->
+          UNCAUGHT_LOGGER.log(Level.SEVERE,
+              "Uncaught exception in thread " + thread.getName(), throwable));
+    }
   }
 
   /** Flushes and closes active root file handlers (useful on shutdown and in Windows tests). */
   public static void close() {
+    synchronized (LogSetup.class) {
+      if (uncaughtHandlerInstalled) {
+        Thread.setDefaultUncaughtExceptionHandler(previousUncaughtHandler);
+        previousUncaughtHandler = null;
+        uncaughtHandlerInstalled = false;
+      }
+    }
     Logger root = LogManager.getLogManager().getLogger("");
     for (Handler handler : root.getHandlers()) {
       root.removeHandler(handler);
@@ -193,6 +216,7 @@ public final class LogSetup {
     private static String safeExceptionMessage(Throwable error) {
       if (error instanceof CloudFoundryException
           || error instanceof KeystoreService.SafeKeystoreException
+          || error instanceof TruststoreService.SafeTruststoreException
           || error instanceof SSLException
           || error instanceof GeneralSecurityException
           || error instanceof ConnectException
