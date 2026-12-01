@@ -6,7 +6,7 @@
         },
         "mock-server": {
             "script-ref": "wiremock/MockServer.java",
-            "description": "WireMock server that simulates UAA and the Cloud Foundry v3 API on port 9090"
+            "description": "WireMock and mock SSH server that simulates UAA, Cloud Foundry v3 API, and app SSH on ports 9090 and 2222"
         }
     }
 }

@@ -2,6 +2,7 @@ package cf.explorer.ui;
 
 import cf.explorer.catalog.CloudFoundryException;
 import cf.explorer.keystore.KeystoreService;
+import cf.explorer.truststore.TruststoreService;
 import java.net.ConnectException;
 import java.net.UnknownHostException;
 import java.net.http.HttpConnectTimeoutException;
@@ -23,7 +24,8 @@ public final class ErrorMessages {
     Throwable cause = unwrap(error);
     for (Throwable current = cause; current != null; current = current.getCause()) {
       if (current instanceof CloudFoundryException
-          || current instanceof KeystoreService.SafeKeystoreException) {
+          || current instanceof KeystoreService.SafeKeystoreException
+          || current instanceof TruststoreService.SafeTruststoreException) {
         return current.getMessage();
       }
       if (current instanceof SSLException) {

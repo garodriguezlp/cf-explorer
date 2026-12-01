@@ -7,7 +7,18 @@
 
 //DEPS org.wiremock:wiremock-standalone:3.5.3
 //DEPS info.picocli:picocli:4.7.6
+//DEPS org.slf4j:slf4j-api:2.0.17
+//DEPS org.slf4j:slf4j-jdk14:2.0.17
+//DEPS org.apache.sshd:sshd-common:2.12.1
+//DEPS org.apache.sshd:sshd-core:2.12.1
 
+import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
+import static com.github.tomakehurst.wiremock.client.WireMock.equalTo;
+import static com.github.tomakehurst.wiremock.client.WireMock.get;
+import static com.github.tomakehurst.wiremock.client.WireMock.matching;
+import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
+import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
+import static com.github.tomakehurst.wiremock.client.WireMock.urlPathMatching;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
@@ -16,20 +27,39 @@ import com.github.tomakehurst.wiremock.extension.ResponseDefinitionTransformerV2
 import com.github.tomakehurst.wiremock.http.ResponseDefinition;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.PublicKey;
+import java.security.SecureRandom;
+import java.security.cert.Certificate;
+import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.apache.sshd.common.util.buffer.ByteArrayBuffer;
+import org.apache.sshd.server.Environment;
+import org.apache.sshd.server.ExitCallback;
+import org.apache.sshd.server.SshServer;
+import org.apache.sshd.server.channel.ChannelSession;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
@@ -53,14 +83,26 @@ public class MockServer implements Callable<Integer> {
       Pattern.compile("^/v3/builds/([^/]+)$");
   private static final Pattern APP_DROPLET_PATH =
       Pattern.compile("^/v3/apps/([^/]+)/relationships/current_droplet$");
+  private static final Pattern APP_SSH_ENABLED_PATH =
+      Pattern.compile("^/v3/apps/([^/]+)/ssh_enabled$");
+  private static final Pattern APP_WEB_PROCESS_PATH =
+      Pattern.compile("^/v3/apps/([^/]+)/processes/web$");
   private static final Pattern WEB_APP_PATH =
       Pattern.compile("^/organizations/([^/]+)/spaces/([^/]+)/applications/([^/]+)$");
+  private static final String DEFAULT_TRUSTSTORE_PATH = "/etc/ssl/certs/ca-certificates.crt";
+  private static final String SSH_OAUTH_CLIENT = "ssh-proxy";
 
   @Option(
       names = "--port",
       description = "Port to listen on.",
       defaultValue = "${MOCK_SERVER_PORT:-9090}")
   private int port;
+
+  @Option(
+      names = "--ssh-port",
+      description = "Port for the embedded mock CF SSH proxy (0 for ephemeral).",
+      defaultValue = "${MOCK_SERVER_SSH_PORT:-2222}")
+  private int sshPort;
 
   @Option(
       names = "--root-dir",
@@ -74,16 +116,28 @@ public class MockServer implements Callable<Integer> {
   }
 
   @Override
-  public Integer call() throws InterruptedException {
+  public Integer call() throws Exception {
     FoundationSeed seed = FoundationSeed.load(Path.of(rootDir, "mappings"));
+    Set<String> validSshCodes = ConcurrentHashMap.newKeySet();
+    byte[] caBundle = loadJdkCacertsPem();
+    String caBundleSha256 = sha256Hex(caBundle);
+
+    KeyPair sshHostKey = generateHostKeyPair();
+    String sshHostKeyFingerprint = sha256Base64Fingerprint(sshHostKey.getPublic());
+    SshServer sshServer = startMockSshServer(
+        sshPort, sshHostKey, validSshCodes, caBundle, caBundleSha256);
+    int actualSshPort = sshServer.getPort();
 
     System.out.println("================================================================");
-    System.out.println(" WireMock 3.5.3 — Stateful Cloud Foundry v3 & UAA Simulator");
+    System.out.println(" WireMock 3.5.3 — Stateful Cloud Foundry v3, UAA & SSH Simulator");
     System.out.println("================================================================");
     System.out.println(" Foundation       : " + seed.orgs.size() + " orgs, "
         + seed.spaces.size() + " spaces, " + seed.apps.size() + " apps (all stateful)");
     System.out.println(" Credentials      : admin / admin");
     System.out.println(" Token endpoint   : POST      http://localhost:" + port + "/oauth/token");
+    System.out.println(" API root / SSH   : GET       http://localhost:" + port
+        + "/  -> localhost:" + actualSshPort);
+    System.out.println(" SSH host key FP  : SHA256:" + sshHostKeyFingerprint);
     System.out.println(" Catalog          : GET       http://localhost:" + port
         + "/v3/{organizations,spaces,apps}");
     System.out.println(" Lifecycle        : POST      http://localhost:" + port
@@ -91,32 +145,242 @@ public class MockServer implements Callable<Integer> {
     System.out.println(" Restage          : GET/POST  /v3/apps/*/packages, /v3/builds/*, current_droplet");
     System.out.println(" Env editor/export: GET/PATCH http://localhost:" + port
         + "/v3/apps/*/environment_variables");
+    System.out.println(" Truststore SSH   : " + DEFAULT_TRUSTSTORE_PATH
+        + " (" + caBundle.length + " B from JDK cacerts)");
     System.out.println(" Keystore         : Pre-seeded KEYSTORE + KEYSTORE_PASSWORD on all 16 apps");
     System.out.println(" Apps Manager UI  : GET       http://localhost:" + port
         + "/organizations/*/spaces/*/applications/*");
     System.out.println("================================================================");
     System.out.println();
 
+    StatefulFoundationTransformer transformer =
+        new StatefulFoundationTransformer(seed, port, validSshCodes);
     WireMockServer server =
         new WireMockServer(
             wireMockConfig()
                 .port(port)
                 .usingFilesUnderDirectory(rootDir)
-                .extensions(new StatefulFoundationTransformer(seed)));
+                .extensions(transformer));
 
     server.start();
-    System.out.println("WireMock listening on port " + port + " — press Ctrl+C to stop");
+    registerSshApiStubs(server, port, actualSshPort, sshHostKeyFingerprint);
+    System.out.println("WireMock listening on port " + port
+        + " and mock SSH proxy on port " + actualSshPort + " — press Ctrl+C to stop");
 
     Runtime.getRuntime()
         .addShutdownHook(
             new Thread(
                 () -> {
-                  System.out.println("\nShutting down WireMock...");
+                  System.out.println("\nShutting down WireMock and mock SSH proxy...");
+                  try {
+                    sshServer.stop();
+                  } catch (IOException ignored) {
+                    // Best-effort shutdown
+                  }
                   server.stop();
                 }));
 
     Thread.currentThread().join();
     return 0;
+  }
+
+  private static void registerSshApiStubs(
+      WireMockServer server, int httpPort, int actualSshPort, String hostKeyFingerprint) {
+    ObjectMapper mapper = new ObjectMapper();
+    ObjectNode rootBody = mapper.createObjectNode();
+    ObjectNode links = rootBody.putObject("links");
+    links.putObject("self").put("href", "http://localhost:" + httpPort);
+    links.putObject("cloud_controller_v3").put("href", "http://localhost:" + httpPort + "/v3");
+    links.putObject("uaa").put("href", "http://localhost:" + httpPort);
+    ObjectNode appSsh = links.putObject("app_ssh");
+    appSsh.put("href", "localhost:" + actualSshPort);
+    ObjectNode meta = appSsh.putObject("meta");
+    meta.put("host_key_fingerprint", hostKeyFingerprint);
+    meta.put("oauth_client", SSH_OAUTH_CLIENT);
+
+    server.stubFor(get(urlEqualTo("/"))
+        .willReturn(aResponse()
+            .withStatus(200)
+            .withHeader("Content-Type", "application/json")
+            .withJsonBody(rootBody)));
+
+    server.stubFor(get(urlPathMatching("/v3/apps/[^/]+/ssh_enabled"))
+        .withHeader("Authorization", matching("Bearer .+"))
+        .willReturn(aResponse()
+            .withStatus(200)
+            .withHeader("Content-Type", "application/json")
+            .withBody("{\"enabled\":true,\"reason\":\"\"}")));
+
+    server.stubFor(get(urlPathMatching("/v3/apps/[^/]+/processes/web"))
+        .withHeader("Authorization", matching("Bearer .+"))
+        .willReturn(aResponse()
+            .withStatus(200)
+            .withHeader("Content-Type", "application/json")
+            .withBody("{\"guid\":\"web-process\",\"type\":\"web\"}")));
+
+    server.stubFor(get(urlPathEqualTo("/oauth/authorize"))
+        .withQueryParam("response_type", equalTo("code"))
+        .withQueryParam("client_id", equalTo(SSH_OAUTH_CLIENT))
+        .withHeader("Authorization", matching("Bearer .+"))
+        .willReturn(aResponse().withStatus(302)));
+  }
+
+  private static SshServer startMockSshServer(
+      int bindPort,
+      KeyPair hostKey,
+      Set<String> validSshCodes,
+      byte[] caBundle,
+      String caBundleSha256) throws IOException {
+    SshServer sshServer = SshServer.setUpDefaultServer();
+    sshServer.setHost("127.0.0.1");
+    sshServer.setPort(bindPort);
+    sshServer.setKeyPairProvider(session -> List.of(hostKey));
+    sshServer.setPasswordAuthenticator((username, password, session) -> {
+      boolean ok = username != null
+          && username.startsWith("cf:")
+          && username.endsWith("/0")
+          && password != null
+          && validSshCodes.remove(password);
+      System.out.printf("[mock-ssh]    AUTH    user=%s -> %s%n",
+          username, ok ? "ACCEPTED" : "REJECTED");
+      return ok;
+    });
+    sshServer.setCommandFactory((channel, command) ->
+        new MockTruststoreCommand(command, caBundle, caBundleSha256));
+    sshServer.start();
+    return sshServer;
+  }
+
+  private static final class MockTruststoreCommand
+      implements org.apache.sshd.server.command.Command {
+    private final String command;
+    private final byte[] caBundle;
+    private final String caBundleSha256;
+    private OutputStream out;
+    private OutputStream err;
+    private ExitCallback callback;
+
+    private MockTruststoreCommand(String command, byte[] caBundle, String caBundleSha256) {
+      this.command = command;
+      this.caBundle = caBundle;
+      this.caBundleSha256 = caBundleSha256;
+    }
+
+    @Override
+    public void setInputStream(InputStream in) {}
+
+    @Override
+    public void setOutputStream(OutputStream out) {
+      this.out = out;
+    }
+
+    @Override
+    public void setErrorStream(OutputStream err) {
+      this.err = err;
+    }
+
+    @Override
+    public void setExitCallback(ExitCallback callback) {
+      this.callback = callback;
+    }
+
+    @Override
+    public void start(ChannelSession channel, Environment env) {
+      Thread worker = new Thread(() -> execute(), "mock-ssh-exec");
+      worker.setDaemon(true);
+      worker.start();
+    }
+
+    private void execute() {
+      int exitCode = 1;
+      try {
+        String trimmed = command != null ? command.strip() : "";
+        System.out.printf("[mock-ssh]    EXEC    %s%n", trimmed);
+        if (trimmed.startsWith("cat ")) {
+          String path = unquote(trimmed.substring(4).strip());
+          if (DEFAULT_TRUSTSTORE_PATH.equals(path)) {
+            out.write(caBundle);
+            out.flush();
+            exitCode = 0;
+          } else {
+            err.write(("cat: " + path + ": No such file or directory\n")
+                .getBytes(StandardCharsets.UTF_8));
+            err.flush();
+          }
+        } else if (trimmed.startsWith("sha256sum ")) {
+          String path = unquote(trimmed.substring(10).strip());
+          if (DEFAULT_TRUSTSTORE_PATH.equals(path)) {
+            out.write((caBundleSha256 + "  " + path + "\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            exitCode = 0;
+          } else {
+            err.write(("sha256sum: " + path + ": No such file or directory\n")
+                .getBytes(StandardCharsets.UTF_8));
+            err.flush();
+          }
+        } else {
+          err.write(("Unsupported mock command: " + trimmed + "\n")
+              .getBytes(StandardCharsets.UTF_8));
+          err.flush();
+        }
+      } catch (IOException ignored) {
+        exitCode = 1;
+      } finally {
+        callback.onExit(exitCode);
+      }
+    }
+
+    @Override
+    public void destroy(ChannelSession channel) {}
+
+    private static String unquote(String arg) {
+      if (arg.length() >= 2 && arg.startsWith("'") && arg.endsWith("'")) {
+        return arg.substring(1, arg.length() - 1);
+      }
+      return arg;
+    }
+  }
+
+  private static KeyPair generateHostKeyPair() throws Exception {
+    KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
+    gen.initialize(2048);
+    return gen.generateKeyPair();
+  }
+
+  private static String sha256Base64Fingerprint(PublicKey key) throws Exception {
+    ByteArrayBuffer buf = new ByteArrayBuffer();
+    buf.putRawPublicKey(key);
+    byte[] digest = MessageDigest.getInstance("SHA-256").digest(buf.getCompactData());
+    return Base64.getEncoder().withoutPadding().encodeToString(digest);
+  }
+
+  private static byte[] loadJdkCacertsPem() throws Exception {
+    Path cacerts = Path.of(System.getProperty("java.home"), "lib", "security", "cacerts");
+    KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
+    try (InputStream in = Files.newInputStream(cacerts)) {
+      ks.load(in, "changeit".toCharArray());
+    }
+    StringBuilder pem = new StringBuilder();
+    Base64.Encoder mime = Base64.getMimeEncoder(64, new byte[] {'\n'});
+    for (String alias : Collections.list(ks.aliases())) {
+      Certificate cert = ks.getCertificate(alias);
+      if (cert instanceof X509Certificate x509) {
+        pem.append("-----BEGIN CERTIFICATE-----\n")
+            .append(mime.encodeToString(x509.getEncoded()))
+            .append("\n-----END CERTIFICATE-----\n");
+      }
+    }
+    return pem.toString().getBytes(StandardCharsets.UTF_8);
+  }
+
+  private static String sha256Hex(byte[] data) throws Exception {
+    byte[] digest = MessageDigest.getInstance("SHA-256").digest(data);
+    StringBuilder hex = new StringBuilder(digest.length * 2);
+    for (byte b : digest) {
+      hex.append(Character.forDigit((b >>> 4) & 0xF, 16));
+      hex.append(Character.forDigit(b & 0xF, 16));
+    }
+    return hex.toString();
   }
 
   private record SpaceMeta(String guid, String name, String orgGuid) {}
@@ -321,8 +585,9 @@ public class MockServer implements Callable<Integer> {
         }
       }
 
-      // Preserve TRUSTSTORE + valid JKS KEYSTORE & KEYSTORE_PASSWORD so /export and /keystore work on every app
-      for (String sharedKey : new String[] {"TRUSTSTORE", "KEYSTORE", "KEYSTORE_PASSWORD"}) {
+      // Set realistic container TRUSTSTORE path + valid JKS KEYSTORE & KEYSTORE_PASSWORD on every app
+      vars.put("TRUSTSTORE", DEFAULT_TRUSTSTORE_PATH);
+      for (String sharedKey : new String[] {"KEYSTORE", "KEYSTORE_PASSWORD"}) {
         String val = baseEnvVars.get(sharedKey);
         if (val != null) {
           vars.put(sharedKey, val);
@@ -358,14 +623,20 @@ public class MockServer implements Callable<Integer> {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final FoundationSeed seed;
+    private final int httpPort;
+    private final Set<String> validSshCodes;
+    private final SecureRandom random = new SecureRandom();
     private final Map<String, String[]> statesByGuid = new ConcurrentHashMap<>();
     private final Map<String, String> dropletsByAppGuid = new ConcurrentHashMap<>();
     private final Map<String, Map<String, String>> envVarsByGuid = new ConcurrentHashMap<>();
     private final Map<String, BuildTrack> buildsByGuid = new ConcurrentHashMap<>();
     private final AtomicInteger buildSeq = new AtomicInteger(100);
 
-    private StatefulFoundationTransformer(FoundationSeed seed) {
+    private StatefulFoundationTransformer(
+        FoundationSeed seed, int httpPort, Set<String> validSshCodes) {
       this.seed = seed;
+      this.httpPort = httpPort;
+      this.validSshCodes = validSshCodes;
     }
 
     @Override
@@ -376,11 +647,52 @@ public class MockServer implements Callable<Integer> {
     @Override
     public ResponseDefinition transform(ServeEvent serveEvent) {
       ResponseDefinition original = serveEvent.getResponseDefinition();
+      String method = serveEvent.getRequest().getMethod().getName();
+      String path = serveEvent.getRequest().getUrl().split("\\?", 2)[0];
+
+      // 0. GET /oauth/authorize — issue single-use SSH authorization code
+      if ("GET".equals(method) && "/oauth/authorize".equals(path)
+          && original.getStatus() == 302) {
+        byte[] bytes = new byte[18];
+        random.nextBytes(bytes);
+        String code = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+        validSshCodes.add(code);
+        System.out.printf("[mock-server] GET     %s -> 302 (issued one-time SSH code)%n", path);
+        return ResponseDefinitionBuilder.like(original)
+            .but()
+            .withHeader("Location", "http://localhost:" + httpPort + "/oauth/authorize?code=" + code)
+            .build();
+      }
+
       if (original.getStatus() < 200 || original.getStatus() >= 300) {
         return original;
       }
-      String method = serveEvent.getRequest().getMethod().getName();
-      String path = serveEvent.getRequest().getUrl().split("\\?", 2)[0];
+
+      // 0b. GET /v3/apps/{guid}/ssh_enabled
+      Matcher sshEnabledMatcher = APP_SSH_ENABLED_PATH.matcher(path);
+      if ("GET".equals(method) && sshEnabledMatcher.matches()) {
+        String guid = sshEnabledMatcher.group(1);
+        if (!seed.apps.containsKey(guid) && !seed.apps.isEmpty()) {
+          return notFound("App not found: " + guid);
+        }
+        ObjectNode body = JSON.createObjectNode();
+        body.put("enabled", true);
+        body.put("reason", "");
+        return ResponseDefinitionBuilder.like(original).but().withJsonBody(body).build();
+      }
+
+      // 0c. GET /v3/apps/{guid}/processes/web
+      Matcher webProcMatcher = APP_WEB_PROCESS_PATH.matcher(path);
+      if ("GET".equals(method) && webProcMatcher.matches()) {
+        String guid = webProcMatcher.group(1);
+        if (!seed.apps.containsKey(guid) && !seed.apps.isEmpty()) {
+          return notFound("App not found: " + guid);
+        }
+        ObjectNode body = JSON.createObjectNode();
+        body.put("guid", guid);
+        body.put("type", "web");
+        return ResponseDefinitionBuilder.like(original).but().withJsonBody(body).build();
+      }
 
       // 1. GET /v3/apps — overlay live state and updated_at
       if ("GET".equals(method) && "/v3/apps".equals(path) && !statesByGuid.isEmpty()) {

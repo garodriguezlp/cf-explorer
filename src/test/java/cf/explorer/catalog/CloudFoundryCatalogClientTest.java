@@ -311,6 +311,124 @@ class CloudFoundryCatalogClientTest {
     }
   }
 
+  @Test
+  void fetchesSshInfoFromRootOrV2FallbackParsesEndpointsChecksSshEnabledAndRequestsOneTimeCode()
+      throws Exception {
+    WireMockServer server = new WireMockServer(wireMockConfig().dynamicPort());
+    server.start();
+    try {
+      server.stubFor(post(urlPathEqualTo("/oauth/token"))
+          .willReturn(okJson("{\"access_token\":\"tok-1\",\"expires_in\":600}")));
+
+      // 1. Root GET / with links.app_ssh
+      server.stubFor(get(urlEqualTo("/"))
+          .willReturn(okJson("{\"links\":{\"app_ssh\":{\"href\":\"ssh.sys.example.com:2222\","
+              + "\"meta\":{\"host_key_fingerprint\":\"fp-abc\",\"oauth_client\":\"ssh-proxy\"}}}}")));
+      CloudFoundryCatalogClient cf = client(server, "admin");
+      CloudFoundryCatalogClient.SshInfo info = cf.fetchSshInfo();
+      assertEquals("ssh.sys.example.com", info.host());
+      assertEquals(2222, info.port());
+      assertEquals("fp-abc", info.hostKeyFingerprint());
+      assertEquals("ssh-proxy", info.oauthClient());
+
+      // 2. Fallback to /v2/info when GET / lacks app_ssh (and blank fingerprint -> null)
+      server.resetAll();
+      server.stubFor(post(urlPathEqualTo("/oauth/token"))
+          .willReturn(okJson("{\"access_token\":\"tok-1\",\"expires_in\":600}")));
+      server.stubFor(get(urlEqualTo("/")).willReturn(okJson("{\"links\":{}}")));
+      server.stubFor(get(urlEqualTo("/v2/info"))
+          .willReturn(okJson("{\"app_ssh_endpoint\":\"ssh://ssh.legacy.example:2223\","
+              + "\"app_ssh_host_key_fingerprint\":\"   \","
+              + "\"app_ssh_oauth_client\":\"legacy-ssh\"}")));
+      CloudFoundryCatalogClient.SshInfo v2Info = cf.fetchSshInfo();
+      assertEquals("ssh.legacy.example", v2Info.host());
+      assertEquals(2223, v2Info.port());
+      assertNull(v2Info.hostKeyFingerprint());
+      assertEquals("legacy-ssh", v2Info.oauthClient());
+
+      // 3. Neither source advertises SSH
+      server.resetAll();
+      server.stubFor(post(urlPathEqualTo("/oauth/token"))
+          .willReturn(okJson("{\"access_token\":\"tok-1\",\"expires_in\":600}")));
+      server.stubFor(get(urlEqualTo("/")).willReturn(okJson("{\"links\":{}}")));
+      server.stubFor(get(urlEqualTo("/v2/info")).willReturn(aResponse().withStatus(404)));
+      CloudFoundryException missingSsh =
+          assertThrows(CloudFoundryException.class, cf::fetchSshInfo);
+      assertTrue(missingSsh.getMessage().contains("does not advertise an app SSH endpoint"),
+          missingSsh.getMessage());
+
+      // 4. Endpoint parsing edge cases
+      CloudFoundryCatalogClient.SshInfo defaultPort =
+          CloudFoundryCatalogClient.parseSshEndpoint("ssh.example.com", "fp", "ssh-proxy");
+      assertEquals("ssh.example.com", defaultPort.host());
+      assertEquals(2222, defaultPort.port());
+      CloudFoundryCatalogClient.SshInfo ipv6 =
+          CloudFoundryCatalogClient.parseSshEndpoint("ssh://[::1]:2224", null, "ssh-proxy");
+      assertEquals("::1", ipv6.host());
+      assertEquals(2224, ipv6.port());
+      assertThrows(CloudFoundryException.class,
+          () -> CloudFoundryCatalogClient.parseSshEndpoint(":2222", null, "ssh-proxy"));
+      assertThrows(CloudFoundryException.class,
+          () -> CloudFoundryCatalogClient.parseSshEndpoint("ssh.example:0", null, "ssh-proxy"));
+      assertThrows(CloudFoundryException.class,
+          () -> CloudFoundryCatalogClient.parseSshEndpoint("ssh.example:70000", null, "ssh-proxy"));
+      assertThrows(CloudFoundryException.class,
+          () -> CloudFoundryCatalogClient.parseSshEndpoint("ssh.example:abc", null, "ssh-proxy"));
+
+      // 5. GET /v3/apps/{guid}/ssh_enabled
+      server.stubFor(get(urlEqualTo("/v3/apps/app-1/ssh_enabled"))
+          .willReturn(okJson("{\"enabled\":true,\"reason\":\"\"}")));
+      assertTrue(cf.fetchSshEnabled("app-1").enabled());
+
+      server.stubFor(get(urlEqualTo("/v3/apps/app-2/ssh_enabled"))
+          .willReturn(okJson("{\"enabled\":false,\"reason\":\"Disabled at the space level\"}")));
+      CloudFoundryCatalogClient.SshEnabled disabled = cf.fetchSshEnabled("app-2");
+      assertFalse(disabled.enabled());
+      assertEquals("Disabled at the space level", disabled.reason());
+
+      server.stubFor(get(urlEqualTo("/v3/apps/app-bad/ssh_enabled"))
+          .willReturn(okJson("{\"enabled\":\"yes\"}")));
+      assertThrows(CloudFoundryException.class, () -> cf.fetchSshEnabled("app-bad"));
+
+      // 6. GET /v3/apps/{guid}/processes/web
+      server.stubFor(get(urlEqualTo("/v3/apps/app-1/processes/web"))
+          .willReturn(okJson("{\"guid\":\"proc-web-123\",\"type\":\"web\"}")));
+      assertEquals("proc-web-123", cf.fetchWebProcessGuid("app-1"));
+
+      // 7. GET /oauth/authorize -> 302 with URL-encoded code, 302 without code, 200, 403
+      server.stubFor(get(urlPathEqualTo("/oauth/authorize"))
+          .withQueryParam("response_type", equalTo("code"))
+          .withQueryParam("client_id", equalTo("ssh-proxy"))
+          .willReturn(aResponse().withStatus(302)
+              .withHeader("Location", "https://uaa.example/callback?foo=1&code=abc%2B123%3D")));
+      assertEquals("abc+123=", cf.requestSshCode("ssh-proxy"));
+
+      server.stubFor(get(urlPathEqualTo("/oauth/authorize"))
+          .withQueryParam("client_id", equalTo("no-code"))
+          .willReturn(aResponse().withStatus(302)
+              .withHeader("Location", "https://uaa.example/callback?foo=1")));
+      CloudFoundryException noCode = assertThrows(CloudFoundryException.class,
+          () -> cf.requestSshCode("no-code"));
+      assertEquals("UAA did not issue an SSH one-time code.", noCode.getMessage());
+
+      server.stubFor(get(urlPathEqualTo("/oauth/authorize"))
+          .withQueryParam("client_id", equalTo("html-200"))
+          .willReturn(aResponse().withStatus(200).withBody("<html>login</html>")));
+      CloudFoundryException got200 = assertThrows(CloudFoundryException.class,
+          () -> cf.requestSshCode("html-200"));
+      assertEquals("UAA did not issue an SSH one-time code (HTTP 200).", got200.getMessage());
+
+      server.stubFor(get(urlPathEqualTo("/oauth/authorize"))
+          .withQueryParam("client_id", equalTo("denied-403"))
+          .willReturn(aResponse().withStatus(403)));
+      CloudFoundryException got403 = assertThrows(CloudFoundryException.class,
+          () -> cf.requestSshCode("denied-403"));
+      assertTrue(got403.getMessage().contains("HTTP 403"), got403.getMessage());
+    } finally {
+      server.stop();
+    }
+  }
+
   private static CloudFoundryCatalogClient client(WireMockServer server, String username) {
     return new CloudFoundryCatalogClient(server.baseUrl(), server.baseUrl(), username, "admin");
   }

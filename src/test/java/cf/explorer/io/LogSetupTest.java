@@ -1,6 +1,8 @@
 package cf.explorer.io;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import cf.explorer.catalog.CloudFoundryException;
@@ -74,5 +76,36 @@ class LogSetupTest {
     assertTrue(content.contains("DEBUG ["), content);
     assertTrue(content.contains("body=password=s3cr3t"), content);
     assertTrue(content.contains("java.lang.IllegalStateException: raw-secret-detail"), content);
+  }
+
+  @Test
+  void routesUncaughtThreadExceptionsToTheLogFileAndRestoresTheHandlerOnClose() throws Exception {
+    Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+    Thread.UncaughtExceptionHandler sentinel = (t, e) -> {};
+    Thread.setDefaultUncaughtExceptionHandler(sentinel);
+    try {
+      Path dir = temp.resolve("uncaught");
+      LogSetup.toFile(dir, false);
+
+      Thread failing = new Thread(() -> {
+        throw new IllegalStateException("secret-thread-boom");
+      }, "test-worker-boom");
+      failing.start();
+      failing.join(5_000);
+      assertFalse(failing.isAlive());
+
+      LogSetup.close();
+      assertSame(sentinel, Thread.getDefaultUncaughtExceptionHandler());
+
+      String content = Files.readString(dir.resolve(LogSetup.LOG_FILE));
+      assertTrue(content.contains("ERROR [test-worker-boom] c.e.uncaught - "
+          + "Uncaught exception in thread test-worker-boom"), content);
+      assertTrue(content.contains("java.lang.IllegalStateException: "
+          + "<message omitted; run with --debug for full details>"), content);
+      assertFalse(content.contains("secret-thread-boom"), content);
+    } finally {
+      LogSetup.close();
+      Thread.setDefaultUncaughtExceptionHandler(previous);
+    }
   }
 }

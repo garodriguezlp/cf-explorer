@@ -12,6 +12,8 @@
 //DEPS com.fasterxml.jackson.core:jackson-databind:2.19.1
 //DEPS org.slf4j:slf4j-api:2.0.17
 //DEPS org.slf4j:slf4j-jdk14:2.0.17
+//DEPS org.apache.sshd:sshd-common:2.12.1
+//DEPS org.apache.sshd:sshd-core:2.12.1
 
 //SOURCES ExplorerCommands.java
 //SOURCES ExplorerScreen.java
@@ -42,15 +44,22 @@
 //SOURCES model/ShellCommands.java
 //SOURCES model/ShellPage.java
 //SOURCES model/ShellState.java
+//SOURCES truststore/AppSshClient.java
+//SOURCES truststore/HostKeyFingerprint.java
+//SOURCES truststore/TruststoreService.java
 //SOURCES ui/AppDeletePage.java
 //SOURCES ui/ApplicationCatalogPage.java
+//SOURCES ui/CertificateListView.java
 //SOURCES ui/EnvEditorPage.java
 //SOURCES ui/EnvExportPage.java
 //SOURCES ui/ErrorMessages.java
 //SOURCES ui/ExportModePage.java
+//SOURCES ui/ExportTruststorePage.java
 //SOURCES ui/KeystoreViewPage.java
 //SOURCES ui/LoadingView.java
 //SOURCES ui/ShellView.java
+//SOURCES ui/TruststorePathPage.java
+//SOURCES ui/TruststoreViewPage.java
 
 package cf.explorer;
 

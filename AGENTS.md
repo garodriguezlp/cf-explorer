@@ -33,7 +33,7 @@ Maven is the development build. Keep both working from the same sources:
   (HTTP, files, clipboard, browser) goes through the worker executor, and results are
   applied through the render dispatcher. Use `ShellState.openAsyncPage` for page-producing
   work; stale results must be dropped when the user has navigated away or quit.
-- Domain packages (`catalog`, `env`, `export`, `keystore`, `lifecycle`, `browser`, `config`) must not depend on
+- Domain packages (`catalog`, `env`, `export`, `keystore`, `lifecycle`, `browser`, `config`, `truststore`) must not depend on
   `ui` or `model`.
 - Commands are registered in `ExplorerCommands`; availability predicates decide when they
   appear in suggestions. Command names are single lowercase words, and top-level/frequent
@@ -48,13 +48,13 @@ Maven is the development build. Keep both working from the same sources:
 ## Security and errors
 
 - By default (`--no-debug`), never log secrets, passwords, tokens, environment values, or raw
-  HTTP bodies, and never expose them in `/export` or `/keystore` summaries. When `--debug`
+  HTTP bodies, and never expose them in `/export`, `/keystore`, or `/truststore` summaries. When `--debug`
   (`CF_DEBUG[_<ENV>]`) is explicitly enabled, full HTTP requests, responses, and unredacted
   exception details are written to `cf-explorer.log`, and the TUI must display a persistent
   global warning banner noting that sensitive data may be logged. The interactive `/env` editor
   displays keys and values on screen so users can inspect and edit them directly.
   User-facing failure text comes from `ui.ErrorMessages.describe`, `CloudFoundryException`,
-  or `KeystoreService.SafeKeystoreException`, never from an arbitrary exception message.
+  `KeystoreService.SafeKeystoreException`, or `TruststoreService.SafeTruststoreException`, never from an arbitrary exception message.
 - Logs go to `~/.cf-explorer[/<env>]/cf-explorer.log` via `io.LogSetup`; nothing may write
   to stdout or stderr while the TUI is running.
 - TLS verification is on by default. Trust-all is only allowed behind

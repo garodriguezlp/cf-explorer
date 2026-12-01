@@ -19,19 +19,29 @@ import cf.explorer.model.ShellCommand;
 import cf.explorer.model.ShellCommands;
 import cf.explorer.model.ShellPage;
 import cf.explorer.model.ShellState;
+import cf.explorer.truststore.TruststoreService;
 import cf.explorer.ui.AppDeletePage;
 import cf.explorer.ui.ApplicationCatalogPage;
 import cf.explorer.ui.EnvEditorPage;
 import cf.explorer.ui.EnvExportPage;
 import cf.explorer.ui.ErrorMessages;
 import cf.explorer.ui.ExportModePage;
+import cf.explorer.ui.ExportTruststorePage;
 import cf.explorer.ui.KeystoreViewPage;
 import cf.explorer.ui.LoadingView;
+import cf.explorer.ui.TruststorePathPage;
+import cf.explorer.ui.TruststoreViewPage;
 import dev.tamboui.style.Color;
+import dev.tamboui.toolkit.element.Element;
+import dev.tamboui.toolkit.event.EventResult;
+import dev.tamboui.tui.event.KeyCode;
+import dev.tamboui.tui.event.KeyEvent;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -134,6 +144,29 @@ public final class ExplorerCommands {
       String envProfile,
       Executor worker,
       Consumer<Runnable> dispatch) {
+    return create(catalogPage, refreshLoader, envExportService, cfWebUrl, browserLauncher,
+        keystoreService, lifecycleService, envEditorService, deletionService, null, envProfile,
+        worker, dispatch);
+  }
+
+  /**
+   * Registers all commands, including {@code /truststore} and truststore download during
+   * {@code /export} when {@code truststoreService} is provided.
+   */
+  public static List<ShellCommand> create(
+      ApplicationCatalogPage catalogPage,
+      ApplicationCatalogPage.ProgressLoader refreshLoader,
+      EnvExportService envExportService,
+      String cfWebUrl,
+      BrowserLauncher browserLauncher,
+      KeystoreService keystoreService,
+      AppLifecycleService lifecycleService,
+      EnvEditorService envEditorService,
+      AppDeletionService deletionService,
+      TruststoreService truststoreService,
+      String envProfile,
+      Executor worker,
+      Consumer<Runnable> dispatch) {
     Objects.requireNonNull(catalogPage);
     Objects.requireNonNull(refreshLoader);
     Objects.requireNonNull(envExportService);
@@ -181,7 +214,7 @@ public final class ExplorerCommands {
             return;
           }
           state.openPage(new ExportModePage(
-              app, mode -> runEnvExport(app, mode, envExportService, state)));
+              app, mode -> runEnvExport(app, mode, envExportService, truststoreService, state)));
         }));
 
     commands.add(new ShellCommand(
@@ -254,6 +287,20 @@ public final class ExplorerCommands {
             }
           });
         }));
+
+    if (truststoreService != null) {
+      commands.add(new ShellCommand(
+          "truststore",
+          "Download and inspect selected app CA truststore over SSH",
+          state -> state.selected(ApplicationCatalog.App.class) != null,
+          state -> {
+            ApplicationCatalog.App app = state.selected(ApplicationCatalog.App.class);
+            if (app == null) {
+              return;
+            }
+            beginTruststore(app, truststoreService, envProfile, state);
+          }));
+    }
 
     if (lifecycleService != null) {
       commands.add(lifecycleCommand(Operation.START, "Start selected app",
@@ -665,10 +712,70 @@ public final class ExplorerCommands {
     }
   }
 
+  private static void beginTruststore(
+      ApplicationCatalog.App app,
+      TruststoreService truststoreService,
+      String envProfile,
+      ShellState state) {
+    state.openAsyncPage("Checking SSH access for " + app.name(), () -> {
+      try (var opMdc = MDC.putCloseable("op", "truststore");
+           var appMdc = MDC.putCloseable("app", app.name())) {
+        TruststoreService.Preflight preflight = truststoreService.preflight(app);
+        return new TruststorePathPage(
+            preflight,
+            envProfile,
+            preflight.detectedRemotePath(),
+            truststoreService.outputDir(),
+            state,
+            remotePath -> runTruststorePull(preflight, remotePath, truststoreService, state));
+      } catch (TruststoreService.SafeTruststoreException ex) {
+        LOG.warn("Truststore preflight failed for {} ({}): {}",
+            app.name(), app.guid(), ex.getMessage());
+        return backOnEnterErrorPage(" Truststore Error ", ex.getMessage(), state);
+      } catch (InterruptedException ex) {
+        Thread.currentThread().interrupt();
+        throw new CompletionException(ex);
+      } catch (IOException ex) {
+        LOG.warn("Truststore preflight failed for {} ({})", app.name(), app.guid(), ex);
+        return backOnEnterErrorPage(" Truststore Error ",
+            "Truststore check failed: " + ErrorMessages.describe(ex), state);
+      }
+    });
+  }
+
+  private static void runTruststorePull(
+      TruststoreService.Preflight preflight,
+      String remotePath,
+      TruststoreService truststoreService,
+      ShellState state) {
+    if (state.activePage() instanceof TruststorePathPage) {
+      state.backNow();
+    }
+    ApplicationCatalog.App app = preflight.app();
+    state.openAsyncPage("Downloading truststore from " + app.name(), () -> {
+      try (var opMdc = MDC.putCloseable("op", "truststore");
+           var appMdc = MDC.putCloseable("app", app.name())) {
+        return new TruststoreViewPage(truststoreService.pull(preflight, remotePath));
+      } catch (TruststoreService.SafeTruststoreException ex) {
+        LOG.warn("Truststore download failed for {} ({}): {}",
+            app.name(), app.guid(), ex.getMessage());
+        return backOnEnterErrorPage(" Truststore Error ", ex.getMessage(), state);
+      } catch (InterruptedException ex) {
+        Thread.currentThread().interrupt();
+        throw new CompletionException(ex);
+      } catch (IOException ex) {
+        LOG.warn("Truststore download failed for {} ({})", app.name(), app.guid(), ex);
+        return backOnEnterErrorPage(" Truststore Error ",
+            "Truststore download failed: " + ErrorMessages.describe(ex), state);
+      }
+    });
+  }
+
   private static void runEnvExport(
       ApplicationCatalog.App app,
       EnvKeyNormalizer.Mode mode,
       EnvExportService envExportService,
+      TruststoreService truststoreService,
       ShellState state) {
     if (state.activePage() instanceof ExportModePage) {
       state.backNow();
@@ -676,7 +783,20 @@ public final class ExplorerCommands {
     state.openAsyncPage("Exporting environment for " + app.name(), () -> {
       try (var opMdc = MDC.putCloseable("op", "export");
            var appMdc = MDC.putCloseable("app", app.name())) {
-        return new EnvExportPage(envExportService.export(app, mode));
+        EnvExportService.Prepared prepared = envExportService.prepare(app, mode);
+        Optional<String> remotePath = truststoreService != null
+            ? truststoreRemotePath(prepared) : Optional.empty();
+        if (remotePath.isEmpty()) {
+          return finishEnvExport(prepared, Map.of(), null, envExportService);
+        }
+        String resolvedPath = remotePath.get();
+        LOG.info("Detected truststore env key '{}' for app {} ({}); offering SSH download from {}",
+            prepared.truststoreKey().orElseThrow(), app.name(), app.guid(), resolvedPath);
+        return new ExportTruststorePage(
+            app,
+            resolvedPath,
+            download -> continueEnvExport(
+                prepared, resolvedPath, download, envExportService, truststoreService, state));
       } catch (InterruptedException ex) {
         Thread.currentThread().interrupt();
         throw new CompletionException(ex);
@@ -687,12 +807,119 @@ public final class ExplorerCommands {
     });
   }
 
+  private static void continueEnvExport(
+      EnvExportService.Prepared prepared,
+      String remotePath,
+      boolean download,
+      EnvExportService envExportService,
+      TruststoreService truststoreService,
+      ShellState state) {
+    if (state.activePage() instanceof ExportTruststorePage) {
+      state.backNow();
+    }
+    ApplicationCatalog.App app = prepared.app();
+    String label = download
+        ? "Downloading truststore and exporting " + app.name()
+        : "Exporting environment for " + app.name();
+    state.openAsyncPage(label, () -> {
+      try (var opMdc = MDC.putCloseable("op", "export");
+           var appMdc = MDC.putCloseable("app", app.name())) {
+        if (!download) {
+          LOG.info("Skipping truststore download during /export for app {} ({})",
+              app.name(), app.guid());
+          return finishEnvExport(prepared, Map.of(),
+              "Download skipped; TRUSTSTORE was not exported.", envExportService);
+        }
+        try {
+          TruststoreService.Preflight preflight =
+              truststoreService.preflight(app, prepared.vars());
+          TruststoreService.PullResult pulled = truststoreService.pull(preflight, remotePath);
+          String localPath = pulled.savedPath().toAbsolutePath().toString();
+          String key = prepared.truststoreKey().orElseThrow();
+          LOG.info("Overriding '{}' in exported .env for app {} ({}) with downloaded truststore {}",
+              key, app.name(), app.guid(), localPath);
+          return finishEnvExport(prepared, Map.of(key, localPath), null, envExportService);
+        } catch (TruststoreService.SafeTruststoreException ex) {
+          LOG.warn("Truststore download during export failed for {} ({}): {}",
+              app.name(), app.guid(), ex.getMessage());
+          return finishEnvExport(prepared, Map.of(),
+              "Truststore not downloaded: " + ex.getMessage(), envExportService);
+        } catch (InterruptedException ex) {
+          Thread.currentThread().interrupt();
+          throw new CompletionException(ex);
+        } catch (IOException ex) {
+          LOG.warn("Truststore download during export failed for {} ({})",
+              app.name(), app.guid(), ex);
+          return finishEnvExport(prepared, Map.of(),
+              "Truststore not downloaded: " + ErrorMessages.describe(ex), envExportService);
+        }
+      }
+    });
+  }
+
+  private static ShellPage finishEnvExport(
+      EnvExportService.Prepared prepared,
+      Map<String, String> overrides,
+      String truststoreNote,
+      EnvExportService envExportService) {
+    try {
+      return new EnvExportPage(envExportService.finish(prepared, overrides, truststoreNote));
+    } catch (IOException ex) {
+      LOG.warn("Environment export failed for {} ({})",
+          prepared.app().name(), prepared.app().guid(), ex);
+      return safeErrorPage(" Export Error ", "Export failed: " + ErrorMessages.describe(ex));
+    }
+  }
+
+  private static Optional<String> truststoreRemotePath(EnvExportService.Prepared prepared) {
+    if (prepared.truststoreKey().isEmpty()) {
+      return Optional.empty();
+    }
+    String key = prepared.truststoreKey().get();
+    Optional<String> raw = prepared.truststoreRemotePath();
+    if (raw.isEmpty()) {
+      LOG.info("Env variable '{}' for app {} ({}) is blank; skipping truststore download prompt",
+          key, prepared.app().name(), prepared.app().guid());
+      return Optional.empty();
+    }
+    try {
+      return Optional.of(TruststoreService.validateRemotePath(raw.get()));
+    } catch (TruststoreService.SafeTruststoreException ex) {
+      LOG.info("Env variable '{}' for app {} ({}) is not a valid absolute remote path; "
+          + "skipping truststore download prompt",
+          key, prepared.app().name(), prepared.app().guid());
+      return Optional.empty();
+    }
+  }
+
   private static ShellPage safeErrorPage(String title, String message) {
     return () -> panel(column(
         text(" " + message).fg(Color.LIGHT_YELLOW),
         text(""),
         text(" Press Esc or /back to return to the app catalog.").dim()))
         .title(title).rounded().borderColor(Color.RED).fill();
+  }
+
+  private static ShellPage backOnEnterErrorPage(String title, String message, ShellState state) {
+    return new ShellPage() {
+      @Override
+      public EventResult handleKey(KeyEvent event) {
+        if (event.isKey(KeyCode.ENTER)) {
+          state.backNow();
+          return EventResult.HANDLED;
+        }
+        return EventResult.UNHANDLED;
+      }
+
+      @Override
+      public Element render() {
+        return panel(column(
+            text(" " + message).fg(Color.LIGHT_YELLOW),
+            text(""),
+            text(" Press Enter, Esc, or /back to return to the app catalog.").dim()))
+            .title(title).rounded().borderColor(Color.RED).fill();
+      }
+    };
   }
 
   private static Throwable unwrap(Throwable error) {
