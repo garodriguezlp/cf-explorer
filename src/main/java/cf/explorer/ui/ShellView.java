@@ -9,8 +9,11 @@ import static dev.tamboui.toolkit.Toolkit.text;
 import cf.explorer.model.Activity;
 import cf.explorer.model.ShellCommand;
 import cf.explorer.model.ShellState;
+import cf.explorer.model.ShellState.BackgroundNotice;
+import cf.explorer.model.ShellState.StatusKind;
 import dev.tamboui.layout.Rect;
 import dev.tamboui.style.Color;
+import dev.tamboui.style.Overflow;
 import dev.tamboui.style.Style;
 import dev.tamboui.terminal.Frame;
 import dev.tamboui.text.Line;
@@ -36,7 +39,7 @@ public final class ShellView {
         .onKeyEvent(event -> handleKey(event, state, quit));
   }
 
-  private static Element layout(ShellState state, int height) {
+  private static Element layout(ShellState state, int width, int height) {
     boolean compact = height < 16;
     List<Element> layout = new ArrayList<>();
     if (state.debugMode()) {
@@ -112,6 +115,19 @@ public final class ShellView {
     if (!state.status().isEmpty()) {
       layout.add(statusLine(state));
     }
+    BackgroundNotice notice = state.backgroundNotice();
+    if (notice != null && state.confirmation() == null) {
+      layout.add(text(" " + notice.message()).fg(statusColor(notice.kind())).length(1));
+      if (notice.path() != null) {
+        String path = " File: " + notice.path();
+        int columns = Math.max(1, width);
+        int rows = Math.min(compact ? 2 : 3, 1 + (path.length() - 1) / columns);
+        layout.add(text(path).overflow(Overflow.WRAP_CHARACTER).length(rows));
+      }
+      if (notice.warning() != null && !compact) {
+        layout.add(text(" " + notice.warning()).fg(Color.LIGHT_YELLOW).length(1));
+      }
+    }
     if (compact) {
       layout.add(text(" Esc back/cancel  |  Ctrl+C quit").fg(Color.GRAY));
     } else {
@@ -126,12 +142,7 @@ public final class ShellView {
   private static Element statusLine(ShellState state) {
     Activity activity = state.statusActivity();
     if (activity == null) {
-      Color color = switch (state.statusKind()) {
-        case SUCCESS -> Color.LIGHT_GREEN;
-        case ERROR -> Color.LIGHT_RED;
-        case INFO -> Color.LIGHT_YELLOW;
-      };
-      return text(" " + state.status()).fg(color);
+      return text(" " + state.status()).fg(statusColor(state.statusKind()));
     }
     long seconds = activity.elapsed().toSeconds();
     List<Span> spans = new ArrayList<>();
@@ -143,6 +154,14 @@ public final class ShellView {
           Style.create().fg(Color.GRAY)));
     }
     return richText(Text.from(Line.from(spans)));
+  }
+
+  private static Color statusColor(StatusKind kind) {
+    return switch (kind) {
+      case SUCCESS -> Color.LIGHT_GREEN;
+      case ERROR -> Color.LIGHT_RED;
+      case INFO -> Color.LIGHT_YELLOW;
+    };
   }
 
   /** One command-view row: {@code /name  Ctrl+K  description}, with aligned columns. */
@@ -176,7 +195,7 @@ public final class ShellView {
 
     @Override
     protected void renderContent(Frame frame, Rect area, RenderContext context) {
-      context.renderChild(layout(state, area.height()), frame, area);
+      context.renderChild(layout(state, area.width(), area.height()), frame, area);
     }
   }
 
@@ -210,6 +229,9 @@ public final class ShellView {
    * root page receives Esc so it can clear its filter.
    */
   public static EventResult handleKey(KeyEvent event, ShellState state, Runnable quit) {
+    if (state.quitRequested()) {
+      return EventResult.HANDLED;
+    }
     if (!event.isPressOrRepeat()) {
       return EventResult.UNHANDLED;
     }
@@ -218,7 +240,7 @@ public final class ShellView {
     char shortcut = shortcutKey(event, state);
     if (event.isCtrlC()) {
       state.requestQuit();
-      quit.run();
+      state.whenQuitReady(quit);
     } else if (state.confirmation() != null) {
       boolean dangerous = state.confirmation().dangerous();
       boolean typedYes = event.isTyping() && !event.hasNonShiftModifier()
@@ -232,7 +254,7 @@ public final class ShellView {
       if (confirmKey) {
         state.acceptConfirmation();
         if (state.quitRequested()) {
-          quit.run();
+          state.whenQuitReady(quit);
         }
       } else if (cancelKey) {
         state.cancelConfirmation();
@@ -240,7 +262,7 @@ public final class ShellView {
       return EventResult.HANDLED;
     } else if (shortcut != ShellCommand.NO_SHORTCUT && state.runShortcut(shortcut)) {
       if (state.quitRequested()) {
-        quit.run();
+        state.whenQuitReady(quit);
       }
     } else if (state.command() == null && !slash
         && (state.page() == null || !event.isKey(KeyCode.ESCAPE))
@@ -269,7 +291,7 @@ public final class ShellView {
     } else if (event.isKey(KeyCode.ENTER)) {
       state.confirm();
       if (state.quitRequested()) {
-        quit.run();
+        state.whenQuitReady(quit);
       }
     } else if (event.isTyping() && !event.hasNonShiftModifier()) {
       state.type(event.codePoint());

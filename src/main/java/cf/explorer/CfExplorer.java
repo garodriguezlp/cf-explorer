@@ -40,6 +40,11 @@
 //SOURCES keystore/KeystoreService.java
 //SOURCES lifecycle/AppDeletionService.java
 //SOURCES lifecycle/AppLifecycleService.java
+//SOURCES logs/AppLogWriter.java
+//SOURCES logs/LogCache.java
+//SOURCES logs/LogCaptureService.java
+//SOURCES logs/RetryAfter.java
+//SOURCES logs/TailDeduplicator.java
 //SOURCES model/Activity.java
 //SOURCES model/ShellCommand.java
 //SOURCES model/ShellCommands.java
@@ -50,6 +55,7 @@
 //SOURCES truststore/TruststoreConverter.java
 //SOURCES truststore/TruststoreService.java
 //SOURCES ui/AppDeletePage.java
+//SOURCES ui/AppLogsPage.java
 //SOURCES ui/ApplicationCatalogPage.java
 //SOURCES ui/CertificateListView.java
 //SOURCES ui/EnvEditorPage.java
@@ -285,6 +291,8 @@ public class CfExplorer implements Callable<Integer> {
   }
 
   void showScreen(ExplorerConfig config) throws Exception {
-    new ExplorerScreen(config).run();
+    ExplorerScreen screen = new ExplorerScreen(config);
+    screen.run();
+    screen.quitNotices().forEach(System.out::println);
   }
 }

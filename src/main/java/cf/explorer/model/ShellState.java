@@ -7,13 +7,15 @@ import static dev.tamboui.toolkit.Toolkit.text;
 import dev.tamboui.style.Color;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -31,6 +33,9 @@ public final class ShellState {
   private static final Logger LOG = LoggerFactory.getLogger(ShellState.class);
   /** Visual severity of the current status message. */
   public enum StatusKind { INFO, SUCCESS, ERROR }
+
+  /** The latest detached operation result, kept independently of command/status changes. */
+  public record BackgroundNotice(StatusKind kind, String message, String path, String warning) {}
 
   /**
    * An inline confirmation prompt awaiting {@code Enter}/{@code y} or {@code Esc}/{@code n}. A
@@ -61,9 +66,11 @@ public final class ShellState {
   private final Duration minimumWait;
   private final String debugLogPath;
   private final Deque<ShellPage> previousPages = new ArrayDeque<>();
+  private final List<String> quitNotices = new ArrayList<>();
   private ShellPage page;
   private ShellPage loadingPage;
   private Activity loadingActivity;
+  private FutureTask<ShellPage> cancellableLoad;
   private Activity statusActivity;
   private Confirmation confirmation;
   private String command;
@@ -71,7 +78,11 @@ public final class ShellState {
   private int suggestionIndex;
   private String status = "";
   private StatusKind statusKind = StatusKind.INFO;
+  private BackgroundNotice backgroundNotice;
   private boolean quit;
+  private boolean quitReady;
+  private int pendingCleanup;
+  private Runnable quitAction;
 
   public ShellState(ShellPage rootPage, List<ShellCommand> commands, Executor worker,
       Consumer<Runnable> dispatch) {
@@ -126,6 +137,7 @@ public final class ShellState {
   }
   public String status() { return status; }
   public StatusKind statusKind() { return statusKind; }
+  public BackgroundNotice backgroundNotice() { return backgroundNotice; }
   public Confirmation confirmation() { return confirmation; }
   public boolean debugMode() { return debugLogPath != null; }
   public String debugLogPath() { return debugLogPath; }
@@ -362,20 +374,33 @@ public final class ShellState {
     statusActivity = null;
   }
 
-  /** Shows {@code message} with a status-line spinner until the next status replaces it. */
-  public void showProgress(String message) {
+  /** Shows a status-line spinner and returns the token identifying this particular message. */
+  public Activity showProgress(String message) {
     status = Objects.requireNonNull(message);
     statusKind = StatusKind.INFO;
     statusActivity = Activity.start(message);
+    return statusActivity;
+  }
+
+  /** Clears the progress message only if it still belongs to the same operation. */
+  public void clearProgress(Activity token) {
+    if (token != null && statusActivity == token && token.label().equals(status)) {
+      showStatus("");
+    }
+  }
+
+  public void showBackgroundNotice(BackgroundNotice notice) {
+    backgroundNotice = Objects.requireNonNull(notice);
   }
 
   public void openPage(ShellPage next) {
     Objects.requireNonNull(next);
     confirmation = null;
     if (page != null && page != loadingPage) {
+      page.onLeave(this);
       previousPages.push(page);
     }
-    loadingPage = null;
+    clearLoading();
     page = next;
   }
 
@@ -400,14 +425,70 @@ public final class ShellState {
     Activity cancelled = loading();
     if (cancelled != null) {
       showStatus("Cancelled: " + cancelled.label() + ".");
+    } else if (page != null) {
+      page.onLeave(this);
     }
     confirmation = null;
-    loadingPage = null;
-    loadingActivity = null;
+    clearLoading();
     page = previousPages.poll();
   }
 
-  public void requestQuit() { quit = true; }
+  public void requestQuit() {
+    if (!quit) {
+      quit = true;
+      command = null;
+      cursor = 0;
+      confirmation = null;
+      activePage().onLeave(this);
+      clearLoading();
+    }
+  }
+
+  /** Registers a cleanup already owned by a page; call the returned release on the render thread. */
+  public Runnable deferQuit() {
+    pendingCleanup++;
+    return new Runnable() {
+      private boolean released;
+
+      @Override
+      public void run() {
+        if (!released) {
+          released = true;
+          pendingCleanup--;
+          finishQuitIfReady();
+        }
+      }
+    };
+  }
+
+  /** Runs the terminal quit action once the user has requested exit and cleanups have finished. */
+  public void whenQuitReady(Runnable action) {
+    if (quit && !quitReady) {
+      quitAction = Objects.requireNonNull(action);
+      if (pendingCleanup > 0 && activePage().activity() == null) {
+        showProgress("Finishing background cleanup before exit...");
+      }
+      finishQuitIfReady();
+    }
+  }
+
+  private void finishQuitIfReady() {
+    if (quitAction != null && pendingCleanup == 0) {
+      Runnable ready = quitAction;
+      quitAction = null;
+      quitReady = true;
+      ready.run();
+    }
+  }
+
+  /** A safe result to print once the terminal UI is no longer drawing. */
+  public void addQuitNotice(String notice) {
+    quitNotices.add(Objects.requireNonNull(notice));
+  }
+
+  public List<String> quitNotices() {
+    return List.copyOf(quitNotices);
+  }
 
   /**
    * Opens a loading page, runs {@code work} on the worker, and replaces the loading page with the
@@ -415,6 +496,15 @@ public final class ShellState {
    * The view animates the wait using {@link #loading()}.
    */
   public void openAsyncPage(String label, Supplier<? extends ShellPage> work) {
+    openAsyncPage(label, work, false);
+  }
+
+  /**
+   * Opts read-only setup into interrupting its worker when abandoned, rather than just dropping
+   * the stale page. Leave this off for existing operations that may already be writing.
+   */
+  public void openAsyncPage(String label, Supplier<? extends ShellPage> work,
+      boolean interruptOnLeave) {
     Objects.requireNonNull(label);
     Objects.requireNonNull(work);
     ShellPage loading = () -> panel(text(" " + label + "..."))
@@ -423,31 +513,59 @@ public final class ShellState {
     loadingPage = loading;
     Activity activity = Activity.start(label);
     loadingActivity = activity;
+    FutureTask<ShellPage> task = new FutureTask<>(() -> Objects.requireNonNull(work.get())) {
+      @Override
+      protected void done() {
+        if (isCancelled()) {
+          return;
+        }
+        try {
+          applyAsyncPage(loading, activity, get(), null);
+        } catch (ExecutionException ex) {
+          applyAsyncPage(loading, activity, null, ex.getCause());
+        } catch (InterruptedException ex) {
+          Thread.currentThread().interrupt();
+          applyAsyncPage(loading, activity, null, ex);
+        }
+      }
+    };
+    if (interruptOnLeave) {
+      cancellableLoad = task;
+    }
     try {
-      CompletableFuture.supplyAsync(() -> Objects.requireNonNull(work.get()), worker)
-          .whenComplete((result, error) -> {
-            if (error != null) {
-              logFailure(label, error);
-            }
-            activity.afterAtLeast(minimumWait, () -> {
-              try {
-                dispatch.accept(() -> {
-                  if (page == loading && !quit) {
-                    loadingPage = null;
-                    loadingActivity = null;
-                    page = error == null ? result : failurePage(label);
-                  }
-                });
-              } catch (RuntimeException ex) {
-                logFailure("Render dispatch", ex);
-              }
-            });
-          });
+      worker.execute(task);
     } catch (RejectedExecutionException ex) {
       logFailure(label, ex);
-      loadingPage = null;
-      loadingActivity = null;
+      clearLoading();
       page = failurePage(label);
+    }
+  }
+
+  private void applyAsyncPage(ShellPage loading, Activity activity, ShellPage result,
+      Throwable error) {
+    if (error != null) {
+      logFailure(activity.label(), error);
+    }
+    activity.afterAtLeast(minimumWait, () -> {
+      try {
+        dispatch.accept(() -> {
+          if (page == loading && !quit) {
+            clearLoading();
+            page = error == null ? result : failurePage(activity.label());
+          }
+        });
+      } catch (RuntimeException ex) {
+        logFailure("Render dispatch", ex);
+      }
+    });
+  }
+
+  private void clearLoading() {
+    loadingPage = null;
+    loadingActivity = null;
+    if (cancellableLoad != null) {
+      cancellableLoad.cancel(true);
+      cancellableLoad = null;
     }
   }
 
