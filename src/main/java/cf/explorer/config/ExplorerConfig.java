@@ -22,8 +22,10 @@ public record ExplorerConfig(
     String keystorePasswordVar,
     boolean copyToClipboard,
     boolean debug,
+    int logMaxLines,
     Path profileDir) {
 
+  public static final int DEFAULT_LOG_MAX_LINES = 4_000;
   public static final String DEFAULT_URL = "http://localhost:9090";
   public static final String DEFAULT_USERNAME = "admin";
   public static final String DEFAULT_PASSWORD = "admin";
@@ -48,7 +50,7 @@ public record ExplorerConfig(
       Path profileDir) {
     this(env, uaaUrl, cfApiUrl, cfUsername, cfPassword, cfWebUrl, skipSslValidation, fresh,
         excludeKeys, postProcessors, keystoreVar, keystorePasswordVar, copyToClipboard, false,
-        profileDir);
+        DEFAULT_LOG_MAX_LINES, profileDir);
   }
 
   public ExplorerConfig {
@@ -61,6 +63,9 @@ public record ExplorerConfig(
     postProcessors = Map.copyOf(Objects.requireNonNull(postProcessors));
     Objects.requireNonNull(keystoreVar);
     Objects.requireNonNull(keystorePasswordVar);
+    if (logMaxLines < 1) {
+      throw new IllegalArgumentException("Log line limit must be positive.");
+    }
     Objects.requireNonNull(profileDir);
   }
 

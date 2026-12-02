@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import cf.explorer.catalog.ApplicationCatalog;
 import cf.explorer.catalog.CloudFoundryCatalogClient;
 import cf.explorer.export.EnvExportService;
+import cf.explorer.io.ClipboardSupport;
 import cf.explorer.keystore.KeystoreService;
 import cf.explorer.logs.LogCache;
 import cf.explorer.logs.LogCaptureService;
@@ -118,9 +119,12 @@ class AppLogsCommandTest {
     assertTrue(summary.contains("Downloaded available cached logs (Last 5 minutes)"), summary);
     assertTrue(summary.contains("Captured oldest:"), summary);
     assertTrue(summary.contains("Records written: 1"), summary);
+    assertTrue(summary.contains("File path copied to clipboard."), summary);
     assertFalse(summary.contains("these logs are sensitive"), summary);
     assertEquals(List.of("guid-before"), targets);
-    assertEquals(List.of(0L), cache.starts);
+    assertEquals(2, cache.starts.size());
+    assertEquals(0L, cache.starts.get(0));
+    assertTrue(cache.starts.get(1) > 0, "download starts at the selected window");
     Path output = onlyOutput();
     assertTrue(output.getFileName().toString().endsWith("-cached.log"));
     String written = Files.readString(output);
@@ -355,6 +359,7 @@ class AppLogsCommandTest {
     assertTrue(presets.contains("  Last 15 minutes"), presets);
     assertTrue(presets.contains("  Last 30 minutes"), presets);
     assertTrue(presets.contains("  Full buffer (warning: may be large)"), presets);
+    assertTrue(presets.contains("Download capped at the last 4,000 lines."), presets);
     assertTrue(presets.contains("For older logs beyond the buffer, use Splunk or the CF web app"),
         presets);
 
@@ -371,6 +376,7 @@ class AppLogsCommandTest {
     assertTrue(fullSelected.contains("> Full buffer (warning: may be large)"), fullSelected);
     assertTrue(fullSelected.contains("Warning: Full buffer fetches the entire Log Cache buffer"),
         fullSelected);
+    assertTrue(fullSelected.contains("Download capped at the last 4,000 lines."), fullSelected);
 
     // Return to Last 5 minutes and download
     press(KeyCode.UP);
@@ -419,9 +425,28 @@ class AppLogsCommandTest {
     assertTrue(emptyFive.contains("No log entries in the last 5 minutes. No completed export."),
         emptyFive);
     assertFalse(emptyFive.contains("Buffer starts at"), emptyFive);
+    assertFalse(emptyFive.contains("File path copied to clipboard."), emptyFive);
     try (var files = Files.list(appLogs)) {
       assertEquals(List.of(), files.toList());
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void clipboardConfirmationOnlyAppearsAfterSuccessfulCopy(boolean copyEnabled) throws Exception {
+    cache = new FakeCache(Optional.empty(), false);
+    setupWithClock(guid -> cache, Clock.systemUTC(), copyEnabled, text -> false);
+    catalog.loaded(new ApplicationCatalog(1, 1, List.of(APP)));
+    command("/logs");
+    drain();
+    press(KeyCode.ENTER);
+    press(KeyCode.ENTER);
+    drain();
+
+    String result = screen();
+    assertTrue(result.contains("Downloaded available cached logs"), result);
+    assertFalse(result.contains("File path copied to clipboard."), result);
+    assertEquals(copyEnabled, result.contains("copying its path to the clipboard failed"));
   }
 
   private void setup(Optional<LogCache.Metadata> metadata, boolean failMeta) {
@@ -434,10 +459,15 @@ class AppLogsCommandTest {
   }
 
   private void setupWithClock(Function<String, LogCache> cacheForApp, Clock logsClock) {
+    setupWithClock(cacheForApp, logsClock, true, clipboard::add);
+  }
+
+  private void setupWithClock(Function<String, LogCache> cacheForApp, Clock logsClock,
+      boolean copyEnabled, ClipboardSupport clipboardSupport) {
     appLogs = temp.resolve("example/logs/apps");
     Clock pollClock = Clock.offset(logsClock, Duration.ofSeconds(10));
-    LogCaptureService capture = new LogCaptureService(appLogs, true,
-        clipboard::add, pollClock, worker::add, timers);
+    LogCaptureService capture = new LogCaptureService(appLogs, copyEnabled,
+        clipboardSupport, pollClock, worker::add, timers);
     state = new ShellState(catalog, ExplorerCommands.create(
         catalog, progress -> new ApplicationCatalog(0, 0, List.of()),
         new EnvExportService(guid -> Map.of(), temp, List.of(), Map.of(), false, t -> false),

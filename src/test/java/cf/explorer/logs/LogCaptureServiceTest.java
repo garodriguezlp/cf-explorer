@@ -29,7 +29,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
-import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -59,17 +58,19 @@ class LogCaptureServiceTest {
   }
 
   @Test
-  void cachedDownloadSplitsAtTheMidpointOldestFirstAndPreservesTies() throws Exception {
+  void cachedDownloadPagesForwardAndPreservesBoundaryTies() throws Exception {
     LogCaptureTestSupport.RangeCache cache = new LogCaptureTestSupport.RangeCache();
     long cutoffNanos = LogCaptureTestSupport.instantNanos(CUTOFF);
-    for (int i = 0; i < 700; i++) {
+    for (int i = 0; i < 998; i++) {
       cache.add(LogCaptureTestSupport.envelope(i * 50_000_000L, "old-" + i));
     }
-    for (int i = 0; i < 800; i++) {
-      cache.add(LogCaptureTestSupport.envelope(
-          50L * NANOS_PER_SECOND + i * 50_000_000L, "new-" + i));
+    for (int i = 0; i < 3; i++) {
+      cache.add(LogCaptureTestSupport.envelope(60L * NANOS_PER_SECOND, "tie-" + i));
     }
-    cache.add(LogCaptureTestSupport.envelope(10L * NANOS_PER_SECOND, "tie"));
+    for (int i = 0; i < 500; i++) {
+      cache.add(LogCaptureTestSupport.envelope(
+          60L * NANOS_PER_SECOND + (i + 1) * 50_000_000L, "new-" + i));
+    }
 
     Capture capture = new Capture();
     LogCaptureService service = cachedService(temp.resolve("apps"));
@@ -86,13 +87,13 @@ class LogCaptureServiceTest {
     assertNull(result.coverageWarning());
 
     List<long[]> reads = cache.reads();
-    assertEquals(3, reads.size());
+    assertEquals(2, reads.size());
     assertEquals(0L, reads.get(0)[0]);
     assertEquals(cutoffNanos, reads.get(0)[1]);
-    assertEquals(0L, reads.get(1)[0]);
-    assertEquals(50L * NANOS_PER_SECOND, reads.get(1)[1]);
-    assertEquals(50L * NANOS_PER_SECOND, reads.get(2)[0]);
-    assertEquals(cutoffNanos, reads.get(2)[1]);
+    assertEquals(60L * NANOS_PER_SECOND, reads.get(1)[0]);
+    assertEquals(cutoffNanos, reads.get(1)[1]);
+    assertEquals(List.of("tie-0", "tie-1", "tie-2"),
+        readMessages(result.path()).subList(998, 1001));
 
     List<Long> timestamps = readTimestamps(result.path());
     assertEquals(1501, timestamps.size());
@@ -103,7 +104,57 @@ class LogCaptureServiceTest {
   }
 
   @Test
-  void oneNanosecondSaturationStopsWithPartialFailureAndNoNewerReads() throws Exception {
+  void fullBufferPagesEfficientlyWhenLogsAreNearPresentDay() throws Exception {
+    Instant now = Instant.parse("2026-12-02T20:30:00Z");
+    long end = LogCaptureTestSupport.instantNanos(now);
+    long first = end - NANOS_PER_SECOND;
+    LogCaptureTestSupport.RangeCache cache = new LogCaptureTestSupport.RangeCache();
+    for (int i = 0; i < 5001; i++) {
+      cache.add(LogCaptureTestSupport.envelope(first + i, "msg-" + i));
+    }
+    Capture capture = new Capture();
+    capture.handle = cachedService(temp.resolve("many-pages")).start(cache, "app", "guid",
+        LogCaptureService.Mode.CACHED, now, Optional.empty(),
+        capture.progress::add, capture.results::add);
+    LogCaptureService.Result result = capture.awaitResult();
+
+    assertEquals(LogCaptureService.Outcome.COMPLETE, result.outcome());
+    assertEquals(6, cache.reads().size());
+    assertEquals(0, cache.reads().get(0)[0]);
+    assertEquals(first + 999, cache.reads().get(1)[0]);
+    assertEquals(4000, result.records());
+    List<String> messages = readMessages(result.path());
+    assertEquals("msg-1001", messages.get(0));
+    assertEquals("msg-5000", messages.get(messages.size() - 1));
+  }
+
+  @Test
+  void configuredLimitKeepsNewestCachedLinesAndCopiesPath() throws Exception {
+    LogCaptureTestSupport.RangeCache cache = new LogCaptureTestSupport.RangeCache()
+        .add(LogCaptureTestSupport.envelope(1, "one"),
+            LogCaptureTestSupport.envelope(2, "two"),
+            LogCaptureTestSupport.envelope(3, "three"));
+    AtomicReference<String> copiedPath = new AtomicReference<>();
+    LogCaptureService service = new LogCaptureService(temp.resolve("configured"), true,
+        text -> {
+          copiedPath.set(text);
+          return true;
+        }, new LogCaptureTestSupport.MutableClock(CUTOFF), worker, scheduler, 2);
+    Capture capture = new Capture();
+    capture.handle = service.start(cache, "app", "guid", LogCaptureService.Mode.CACHED, CUTOFF,
+        Optional.empty(), capture.progress::add, capture.results::add);
+    LogCaptureService.Result result = capture.awaitResult();
+
+    assertEquals(LogCaptureService.Outcome.COMPLETE, result.outcome());
+    assertEquals(List.of("two", "three"), readMessages(result.path()));
+    assertTrue(result.coverageWarning().contains("last 2 of 3"));
+    assertEquals(result.path().toAbsolutePath().toString(), copiedPath.get());
+    assertTrue(result.clipboardCopied());
+    assertFalse(result.clipboardFailed());
+  }
+
+  @Test
+  void sameTimestampSaturationStopsWithPartialFailureAndNoNewerReads() throws Exception {
     LogCaptureTestSupport.RangeCache cache = new LogCaptureTestSupport.RangeCache();
     for (int i = 0; i < 1500; i++) {
       cache.add(LogCaptureTestSupport.envelope(42L, "same-" + i));
@@ -130,11 +181,9 @@ class LogCaptureServiceTest {
 
     List<long[]> reads = cache.reads();
     long[] saturationRead = reads.get(reads.size() - 1);
-    assertEquals(42L, saturationRead[0]);
-    assertEquals(43L, saturationRead[1]);
-    for (long[] read : reads) {
-      assertTrue(read[0] < 43L, "no interval newer than the saturated leaf may be read");
-    }
+    assertEquals(1, reads.size());
+    assertEquals(0L, saturationRead[0]);
+    assertEquals(LogCaptureTestSupport.instantNanos(CUTOFF), saturationRead[1]);
   }
 
   @Test
@@ -207,8 +256,6 @@ class LogCaptureServiceTest {
       firstPage.add(LogCaptureTestSupport.envelope(i, "first-" + i));
     }
     cache.respond(firstPage);
-    cache.respond(IntStream.range(0, 500)
-        .mapToObj(i -> LogCaptureTestSupport.envelope(i, "partial-" + i)).toList());
     cache.fail(new CloudFoundryException("Log Cache read failed."));
 
     Capture capture = new Capture();
@@ -218,11 +265,11 @@ class LogCaptureServiceTest {
     LogCaptureService.Result result = capture.awaitResult();
 
     assertEquals(LogCaptureService.Outcome.FAILED, result.outcome());
-    assertEquals(500, result.records());
+    assertEquals(999, result.records());
     assertNotNull(result.error());
     assertTrue(result.path().getFileName().toString().endsWith(".log.part"));
     assertTrue(Files.exists(result.path()));
-    assertEquals(500, Files.readAllLines(result.path(), StandardCharsets.UTF_8).size());
+    assertEquals(999, Files.readAllLines(result.path(), StandardCharsets.UTF_8).size());
     try (var files = Files.list(temp.resolve("apps"))) {
       assertTrue(files.noneMatch(path -> path.getFileName().toString().endsWith(".log")));
     }
@@ -709,7 +756,7 @@ class LogCaptureServiceTest {
   }
 
   @Test
-  void tailRetryResumesTheFailedSplitPageWithoutReplayingCommittedOlderRecords()
+  void tailRetryResumesTheFailedPageWithoutReplayingCommittedOlderRecords()
       throws Exception {
     LogCaptureTestSupport.MutableClock clock =
         new LogCaptureTestSupport.MutableClock(Instant.ofEpochSecond(1000));
@@ -717,15 +764,12 @@ class LogCaptureServiceTest {
     for (int i = 0; i < 1000; i++) {
       forcedPage.add(LogCaptureTestSupport.envelope(T0 + i, "parent-" + i));
     }
-    List<LogCache.Envelope> older = List.of(
-        LogCaptureTestSupport.envelope(T0 + NANOS_PER_SECOND / 5, "old"),
-        LogCaptureTestSupport.envelope(T0 + NANOS_PER_SECOND / 4, "old"));
     List<LogCache.Envelope> newer = List.of(
+        LogCaptureTestSupport.envelope(T0 + 999, "parent-999"),
         LogCaptureTestSupport.envelope(T0 + NANOS_PER_SECOND + NANOS_PER_SECOND / 5, "new"),
         LogCaptureTestSupport.envelope(T0 + NANOS_PER_SECOND + NANOS_PER_SECOND / 4, "new"));
     LogCaptureTestSupport.ScriptedCache cache = new LogCaptureTestSupport.ScriptedCache()
         .respond(forcedPage)
-        .respond(older)
         .fail(new LogCache.RetryableFailure(null, new IOException("temporary")))
         .respond(newer);
     Capture capture = new Capture();
@@ -741,25 +785,81 @@ class LogCaptureServiceTest {
     assertEquals(TimeUnit.SECONDS.toNanos(2), scheduler.takeDelay());
     capture.awaitProgress(progress -> progress.state().startsWith("Retrying"));
     scheduler.runNext();
-    capture.awaitProgress(progress -> progress.records() == 4
+    capture.awaitProgress(progress -> progress.records() == 1002
         && progress.lastSuccessfulPoll() != null);
 
     capture.handle.stop();
     LogCaptureService.Result result = capture.awaitResult();
     assertEquals(LogCaptureService.Outcome.COMPLETE, result.outcome());
-    assertEquals(4, result.records());
-    assertEquals(List.of("old", "old", "new", "new"), readMessages(result.path()));
+    assertEquals(1002, result.records());
+    List<String> messages = readMessages(result.path());
+    assertEquals("parent-0", messages.get(0));
+    assertEquals(List.of("parent-999", "new", "new"), messages.subList(999, 1002));
 
     List<long[]> reads = cache.reads();
-    assertEquals(4, reads.size());
+    assertEquals(3, reads.size());
     assertEquals(T0, reads.get(0)[0]);
     assertEquals(T0 + 2 * NANOS_PER_SECOND, reads.get(0)[1]);
-    assertEquals(T0, reads.get(1)[0]);
-    assertEquals(T0 + NANOS_PER_SECOND, reads.get(1)[1]);
-    assertEquals(T0 + NANOS_PER_SECOND, reads.get(2)[0]);
+    assertEquals(T0 + 999, reads.get(1)[0]);
+    assertEquals(T0 + 2 * NANOS_PER_SECOND, reads.get(1)[1]);
+    assertEquals(T0 + 999, reads.get(2)[0]);
     assertEquals(T0 + 2 * NANOS_PER_SECOND, reads.get(2)[1]);
-    assertEquals(reads.get(2)[0], reads.get(3)[0]);
-    assertEquals(reads.get(2)[1], reads.get(3)[1]);
+    assertEquals(reads.get(1)[0], reads.get(2)[0]);
+    assertEquals(reads.get(1)[1], reads.get(2)[1]);
+  }
+
+  @Test
+  void boundedDownloadsStartAtTheRequestedWindowRegardlessOfMetadata() throws Exception {
+    Instant now = Instant.parse("2026-12-02T20:30:00Z");
+    for (LogWindow window : List.of(LogWindow.LAST_5_MINUTES, LogWindow.LAST_15_MINUTES,
+        LogWindow.LAST_30_MINUTES)) {
+      long start = LogCaptureTestSupport.instantNanos(window.cutoff(now).orElseThrow());
+      long end = LogCaptureTestSupport.instantNanos(now);
+      LogCaptureTestSupport.RangeCache cache = new LogCaptureTestSupport.RangeCache()
+          .add(LogCaptureTestSupport.envelope(start - 1, "outside"),
+              LogCaptureTestSupport.envelope(start, "boundary"),
+              LogCaptureTestSupport.envelope(end - 1, "inside"),
+              LogCaptureTestSupport.envelope(end, "after"));
+      Capture capture = new Capture();
+      capture.handle = cachedService(temp.resolve(window.name())).start(cache, "app", "guid",
+          LogCaptureService.Mode.CACHED, window, now,
+          LogCaptureTestSupport.metadata(1, end + 1, end + 1),
+          capture.progress::add, capture.results::add);
+      LogCaptureService.Result result = capture.awaitResult();
+
+      assertEquals(LogCaptureService.Outcome.COMPLETE, result.outcome());
+      assertEquals(List.of("boundary", "inside"), readMessages(result.path()));
+      assertEquals(1, cache.reads().size());
+      assertEquals(start, cache.reads().get(0)[0]);
+      assertEquals(end, cache.reads().get(0)[1]);
+      assertNull(result.coverageWarning());
+    }
+  }
+
+  @Test
+  void boundedDownloadProbesOlderLogsOnceWhenMetadataIsUnavailable() throws Exception {
+    Instant now = Instant.parse("2026-12-02T20:30:00Z");
+    long start = LogCaptureTestSupport.instantNanos(now.minus(Duration.ofMinutes(5)));
+    long end = LogCaptureTestSupport.instantNanos(now);
+    LogCaptureTestSupport.RangeCache cache = new LogCaptureTestSupport.RangeCache();
+    for (int i = 0; i < 1200; i++) {
+      cache.add(LogCaptureTestSupport.envelope(start - 1200 + i, "outside-" + i));
+    }
+    cache.add(LogCaptureTestSupport.envelope(start, "inside"));
+    Capture capture = new Capture();
+    capture.handle = cachedService(temp.resolve("probe")).start(cache, "app", "guid",
+        LogCaptureService.Mode.CACHED, LogWindow.LAST_5_MINUTES, now, Optional.empty(),
+        capture.progress::add, capture.results::add);
+    LogCaptureService.Result result = capture.awaitResult();
+
+    assertEquals(LogCaptureService.Outcome.COMPLETE, result.outcome());
+    assertEquals(List.of("inside"), readMessages(result.path()));
+    assertNull(result.coverageWarning());
+    assertEquals(2, cache.reads().size());
+    assertEquals(0, cache.reads().get(0)[0]);
+    assertEquals(start, cache.reads().get(0)[1]);
+    assertEquals(start, cache.reads().get(1)[0]);
+    assertEquals(end, cache.reads().get(1)[1]);
   }
 
   @Test

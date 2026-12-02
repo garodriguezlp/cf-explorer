@@ -115,7 +115,7 @@ Type to filter, `/` for commands, `Tab` to complete, `Esc` to go back, `Ctrl+C` 
 | `/refresh` | `Ctrl+R` | Reload from CF; keeps filter and selection |
 | `/back` `/quit` | `Ctrl+B` `Ctrl+X` | Navigate / exit |
 
-**App logs (`/logs`):** writes plain-text `.log` files (local timestamp, `[source] OUT/ERR`, and message/stack traces without JSON envelopes) to `logs/apps/` and copies the file path to the clipboard. Choosing **Download cached logs** lets you pick **Last 5 minutes** (default), **Last 15 minutes**, **Last 30 minutes**, or **Full buffer** (with a size warning), filtering entries client-side in UTC, capping output at the last 2,000 lines, and warning when the buffer starts later than the requested window. For older history beyond the buffer, use Splunk or the CF web app (`/open`).
+**App logs (`/logs`):** writes plain-text `.log` files (local timestamp, `[source] OUT/ERR`, and message/stack traces without JSON envelopes) to `logs/apps/` and copies the file path to the clipboard. Choosing **Download cached logs** lets you pick **Last 5 minutes** (default), **Last 15 minutes**, **Last 30 minutes**, or **Full buffer** (with a size warning), reading the selected UTC window and retaining the last 4,000 lines by default. Change the limit with `--log-max-lines 8000` or `CF_LOG_MAX_LINES=8000` (positive integers only). The limit applies to cached downloads, including Full buffer, not live tail; it caps the final file, not the amount fetched or temporary disk usage. A warning appears when the buffer starts later than the requested window based on available metadata or logs. For older history beyond the buffer, use Splunk or the CF web app (`/open`).
 
 ![Keystore inspection page](docs/cf-explorer-keystore.png)
 
@@ -136,6 +136,7 @@ You can pass options as flags, environment variables, or save defaults in
 | `--cf-web-url` | `CF_WEB_URL` | `http://localhost:9090` |
 | `--[no-]skip-ssl-validation` | `CF_SKIP_SSL_VALIDATION` | `false` (TLS verified) |
 | `--[no-]debug` | `CF_DEBUG` | `false` |
+| `--log-max-lines` | `CF_LOG_MAX_LINES` | `4000` (cached downloads) |
 | `--[no-]copy-to-clipboard` | | `true` |
 | `--fresh` | | `false` (use the local cache for instant startup) |
 | `--exclude-key` | | `TRUSTSTORE` (repeatable, left out of `.env` exports) |
@@ -148,7 +149,8 @@ You can pass options as flags, environment variables, or save defaults in
 
 If you work with more than one foundation, pass `--env <name>` (for example, `--env prod`)
 to read `<VAR>_<ENV>` variables (`CF_API_URL_PROD`, `CF_UAA_URL_PROD`, `CF_WEB_URL_PROD`,
-`CF_USERNAME_PROD`, `CF_PASSWORD_PROD`, `CF_SKIP_SSL_VALIDATION_PROD`, `CF_DEBUG_PROD`)
+`CF_USERNAME_PROD`, `CF_PASSWORD_PROD`, `CF_SKIP_SSL_VALIDATION_PROD`, `CF_DEBUG_PROD`,
+`CF_LOG_MAX_LINES_PROD`)
 first and isolate local files under `~/.cf-explorer/<env>/`. Precedence: CLI flag →
 `CF_*_<ENV>` → `~/.cf-explorer.properties` → `CF_*` → default.
 

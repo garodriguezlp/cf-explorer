@@ -52,7 +52,7 @@ public final class LogCaptureService {
   static final String TAIL_WARNING =
       "Tail capture is best-effort; records that arrive late or are evicted can be missing.";
   static final String TRUNCATION_WARNING =
-      "Log Cache returned a full 1,000-envelope batch for a one-nanosecond interval; "
+      "Log Cache returned a full 1,000-envelope batch with the same timestamp; "
           + "the capture may be truncated.";
   private static final Duration DEFAULT_CLIPBOARD_TIMEOUT = Duration.ofSeconds(2);
   private static final ScheduledThreadPoolExecutor CLIPBOARD_EXECUTOR =
@@ -71,6 +71,12 @@ public final class LogCaptureService {
       Clock clock, Executor worker, ScheduledExecutorService scheduler) {
     this(appsDir, copyToClipboard, clipboard, clock, worker, scheduler,
         DEFAULT_CLIPBOARD_TIMEOUT, RecentLogsFilter.DEFAULT_MAX_LINES);
+  }
+
+  public LogCaptureService(Path appsDir, boolean copyToClipboard, ClipboardSupport clipboard,
+      Clock clock, Executor worker, ScheduledExecutorService scheduler, int maxCachedLines) {
+    this(appsDir, copyToClipboard, clipboard, clock, worker, scheduler,
+        DEFAULT_CLIPBOARD_TIMEOUT, maxCachedLines);
   }
 
   LogCaptureService(Path appsDir, boolean copyToClipboard, ClipboardSupport clipboard,
@@ -173,7 +179,7 @@ public final class LogCaptureService {
 
   public record Result(Outcome outcome, Path path, long records, long bytes,
       Long oldestTimestamp, Long newestTimestamp, String coverageWarning, Throwable error,
-      boolean clipboardFailed) {
+      boolean clipboardCopied, boolean clipboardFailed) {
     public Result {
       Objects.requireNonNull(outcome, "outcome");
     }
@@ -185,9 +191,9 @@ public final class LogCaptureService {
     WRITING
   }
 
-  private record Interval(long start, long end) {
-    long width() {
-      return end - start;
+  private record Interval(long start, long end, boolean probe) {
+    Interval(long start, long end) {
+      this(start, end, false);
     }
   }
 
@@ -377,7 +383,14 @@ public final class LogCaptureService {
         if (mode == Mode.CACHED) {
           cutoff = startNanos;
           windowCutoffUtc = window.cutoff(startedAt).orElse(null);
-          pending.addLast(new Interval(0, cutoff));
+          long start = windowCutoffUtc == null || !windowCutoffUtc.isAfter(Instant.EPOCH)
+              ? 0 : epochNanos(windowCutoffUtc);
+          if (windowCutoffUtc != null && before.isPresent() && before.get().count() > 0) {
+            oldestBufferedUtc = instantOfNanos(before.get().oldestTimestamp());
+          } else if (windowCutoffUtc != null && start > 0) {
+            pending.addLast(new Interval(0, start, true));
+          }
+          pending.addLast(new Interval(start, cutoff));
         } else {
           tailStart = startNanos;
           cursor = tailStart;
@@ -429,7 +442,13 @@ public final class LogCaptureService {
           finishStopped();
           return;
         }
-        processEnvelopes(envelopes, interval, pending);
+        if (interval.probe()) {
+          if (!envelopes.isEmpty()) {
+            oldestBufferedUtc = instantOfNanos(envelopes.get(0).timestamp());
+          }
+        } else {
+          processEnvelopes(envelopes, interval, pending);
+        }
         emitProgress("Downloading cached logs");
       }
     }
@@ -563,14 +582,17 @@ public final class LogCaptureService {
         Deque<Interval> queue) throws IOException {
       List<LogCache.Envelope> rows = envelopes == null ? List.of() : envelopes;
       if (rows.size() >= LogCache.LIMIT) {
-        if (interval.width() <= 1) {
+        long last = rows.get(rows.size() - 1).timestamp();
+        int boundary = rows.size() - 1;
+        while (boundary > 0 && rows.get(boundary - 1).timestamp() == last) {
+          boundary--;
+        }
+        if (boundary == 0) {
           truncation = true;
           throw new CloudFoundryException(TRUNCATION_WARNING);
         }
-        long midpoint = interval.start() + interval.width() / 2;
-        // Depth-first, oldest first: push the newer child before the older child.
-        queue.addFirst(new Interval(midpoint, interval.end()));
-        queue.addFirst(new Interval(interval.start(), midpoint));
+        writeTailAware(rows.subList(0, boundary));
+        queue.addFirst(new Interval(last, interval.end()));
         return;
       }
       writeTailAware(rows);
@@ -816,6 +838,7 @@ public final class LogCaptureService {
       Outcome outcome = requestedOutcome;
       Throwable error = requestedError;
       Path resultPath = writer == null ? null : writer.partPath();
+      boolean clipboardCopied = false;
       boolean clipboardFailed = false;
 
       markWriting();
@@ -852,7 +875,8 @@ public final class LogCaptureService {
       }
 
       if (outcome == Outcome.COMPLETE && resultPath != null && copyToClipboard) {
-        clipboardFailed = !copyPathToClipboard(resultPath);
+        clipboardCopied = copyPathToClipboard(resultPath);
+        clipboardFailed = !clipboardCopied;
       }
 
       long finalRecords = writer == null ? 0 : writer.records();
@@ -860,7 +884,7 @@ public final class LogCaptureService {
       Long finalOldest = finalRecords > 0 ? oldestTimestamp : null;
       Long finalNewest = finalRecords > 0 ? newestTimestamp : null;
       Result result = new Result(outcome, resultPath, finalRecords, finalBytes, finalOldest,
-          finalNewest, warning(), error, clipboardFailed);
+          finalNewest, warning(), error, clipboardCopied, clipboardFailed);
 
       synchronized (lock) {
         terminal = true;

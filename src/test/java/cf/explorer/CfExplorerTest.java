@@ -3,6 +3,7 @@ package cf.explorer;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import cf.explorer.config.EnvProcessor;
@@ -91,6 +92,67 @@ class CfExplorerTest {
     }
   }
 
+  public static class LogLimitProbe {
+    public static void main(String[] args) {
+      CfExplorer app = new CfExplorer();
+      new CommandLine(app).parseArgs(args);
+      System.out.println(app.buildConfig().logMaxLines());
+    }
+  }
+
+  @Test
+  void logLimitResolvesEnvironmentPropertiesProfileAndCli() throws Exception {
+    Path properties = home.resolve(".cf-explorer.properties");
+    ProcessBuilder builder = new ProcessBuilder(
+        Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+        "-Duser.home=" + home, "-cp",
+        System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+        LogLimitProbe.class.getName());
+    builder.environment().remove("JAVA_TOOL_OPTIONS");
+    builder.environment().put("CF_LOG_MAX_LINES", "6000");
+    builder.environment().put("CF_LOG_MAX_LINES_PROD", "7000");
+
+    assertEquals("6000", runProbe(builder));
+    Files.writeString(properties, "log-max-lines=6500\n");
+    assertEquals("6500", runProbe(builder));
+    builder.command().addAll(List.of("--env", "prod"));
+    assertEquals("7000", runProbe(builder));
+    builder.command().addAll(List.of("--log-max-lines", "8000"));
+    assertEquals("8000", runProbe(builder));
+  }
+
+  private static String runProbe(ProcessBuilder builder) throws Exception {
+    Process process = builder.redirectErrorStream(true).start();
+    try {
+      assertTrue(process.waitFor(15, TimeUnit.SECONDS), "Environment probe timed out");
+      String output = new String(process.getInputStream().readAllBytes(),
+          java.nio.charset.StandardCharsets.UTF_8);
+      assertEquals(0, process.exitValue(), output);
+      return output.strip();
+    } finally {
+      if (process.isAlive()) {
+        process.destroyForcibly();
+        process.waitFor();
+      }
+    }
+  }
+
+  @Test
+  void logLimitRejectsInvalidValuesWithoutEchoingThem() {
+    for (String value : List.of("0", "-1", "abc-secret", "2147483648")) {
+      StringWriter error = new StringWriter();
+      CommandLine command = new CommandLine(new CfExplorer()).setErr(new PrintWriter(error));
+      assertEquals(1, command.execute("--log-max-lines", value));
+      assertTrue(error.toString().contains("--log-max-lines"));
+      assertFalse(error.toString().contains(value));
+    }
+    CfExplorer profile = new CfExplorer();
+    new CommandLine(profile).parseArgs("--env", "prod");
+    assertThrows(IllegalArgumentException.class,
+        () -> profile.buildConfig(Map.of("user.home", home.toString())::get,
+            Map.of("CF_LOG_MAX_LINES_PROD", "0")::get));
+  }
+
   private String parseUrl(String... args) {
     CfExplorer app = new CfExplorer();
     new CommandLine(app).parseArgs(args);
@@ -115,6 +177,7 @@ class CfExplorerTest {
     assertNotNull(config);
     assertFalse(config.fresh());
     assertFalse(config.debug());
+    assertEquals(4_000, config.logMaxLines());
     assertTrue(config.copyToClipboard());
     assertEquals(List.of("TRUSTSTORE"), config.excludeKeys());
     assertEquals(Map.of("SPRING_APPLICATION_JSON", EnvProcessor.JSON), config.postProcessors());
