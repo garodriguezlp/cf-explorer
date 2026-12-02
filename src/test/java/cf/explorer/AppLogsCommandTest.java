@@ -120,7 +120,9 @@ class AppLogsCommandTest {
     assertTrue(summary.contains("Records written: 1"), summary);
     assertFalse(summary.contains("these logs are sensitive"), summary);
     assertEquals(List.of("guid-before"), targets);
-    assertEquals(List.of(0L), cache.starts);
+    assertEquals(2, cache.starts.size());
+    assertEquals(0L, cache.starts.get(0));
+    assertTrue(cache.starts.get(1) > 0, "download starts at the selected window");
     Path output = onlyOutput();
     assertTrue(output.getFileName().toString().endsWith("-cached.log"));
     String written = Files.readString(output);

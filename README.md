@@ -115,7 +115,7 @@ Type to filter, `/` for commands, `Tab` to complete, `Esc` to go back, `Ctrl+C` 
 | `/refresh` | `Ctrl+R` | Reload from CF; keeps filter and selection |
 | `/back` `/quit` | `Ctrl+B` `Ctrl+X` | Navigate / exit |
 
-**App logs (`/logs`):** writes plain-text `.log` files (local timestamp, `[source] OUT/ERR`, and message/stack traces without JSON envelopes) to `logs/apps/` and copies the file path to the clipboard. Choosing **Download cached logs** lets you pick **Last 5 minutes** (default), **Last 15 minutes**, **Last 30 minutes**, or **Full buffer** (with a size warning), filtering entries client-side in UTC, capping output at the last 2,000 lines, and warning when the buffer starts later than the requested window. For older history beyond the buffer, use Splunk or the CF web app (`/open`).
+**App logs (`/logs`):** writes plain-text `.log` files (local timestamp, `[source] OUT/ERR`, and message/stack traces without JSON envelopes) to `logs/apps/` and copies the file path to the clipboard. Choosing **Download cached logs** lets you pick **Last 5 minutes** (default), **Last 15 minutes**, **Last 30 minutes**, or **Full buffer** (with a size warning), reading the selected UTC window, capping output at the last 2,000 lines, and warning when the buffer starts later than the requested window based on available metadata or logs. For older history beyond the buffer, use Splunk or the CF web app (`/open`).
 
 ![Keystore inspection page](docs/cf-explorer-keystore.png)
 
