@@ -1,0 +1,15 @@
+Retrieving logs for app billing-api in org finance / space production as admin...
+
+   2026-12-02T19:50:00.000000000Z [APP/PROC/WEB/0] ERR 2026-12-02 19:50:00.000 ERROR LegacyBatchJob - Stale failure outside 30m window
+	at com.example.billing.LegacyBatchJob.run(LegacyBatchJob.java:29)
+Caused by: java.net.SocketTimeoutException: Read timed out
+   2026-12-02T20:05:10.500Z [RTR/1] OUT billing-api.apps.internal - [2026-12-02T20:05:10.500Z] "GET /v1/invoices HTTP/1.1" 200 1842
+   2026-12-02T20:18:30.125000000Z [APP/PROC/WEB/0] OUT 2026-12-02 20:18:30.125 INFO  InvoiceService - Refreshed exchange-rate cache
+   2026-12-02T20:25:00.000000000Z [APP/PROC/WEB/0] OUT 2026-12-02 20:25:00.000 INFO  HealthProbe - Exact five-minute cutoff boundary
+   2026-12-02T20:28:12.456789000Z [APP/PROC/WEB/0] ERR 2026-12-02 20:28:12.456 ERROR PaymentController - Charge attempt failed for order ORD-991
+	at com.example.billing.PaymentGateway.charge(PaymentGateway.java:142)
+	at com.example.billing.PaymentController.createCharge(PaymentController.java:67)
+Caused by: java.io.IOException: Upstream TLS handshake reset
+	at com.example.billing.TlsTransport.open(TlsTransport.java:88)
+	... 14 common frames omitted
+   2026-12-02T15:29:50.10-05:00 [RTR/0] OUT billing-api.apps.internal - [2026-12-02T20:29:50.100Z] "POST /v1/charges HTTP/1.1" 502 94

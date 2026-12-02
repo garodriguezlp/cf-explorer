@@ -38,17 +38,19 @@ class AppLogWriterTest {
   @TempDir Path temp;
 
   @Test
-  void writesStrictNdjsonWithExactBytesAndPrivatePermissions() throws Exception {
+  void writesPlainTextWithoutEnvelopeWithExactBytesAndPrivatePermissions() throws Exception {
     Instant created = Instant.parse("2026-03-04T05:06:07.890Z");
     Path appsDir = temp.resolve("profile").resolve("logs").resolve("apps");
-    AppLogWriter writer = AppLogWriter.create(appsDir, "my app/v1", "guid-1", false, created);
+    AppLogWriter writer = AppLogWriter.create(appsDir, "my app/v1", "guid-1", false, created,
+        java.time.ZoneId.of("America/New_York"));
 
     assertEquals("my-app-v1-guid-1-20260304050607890-cached.log.part",
         writer.partPath().getFileName().toString());
     JsonNode deprecated = JSON.readTree("{\"number\":1,\"enabled\":true}");
-    String message = "first\nsecond \"quoted\" \\ slash \u0001 unicode \u2713";
-    LogCache.Envelope envelope = new LogCache.Envelope(1_700_000_000_000_000_123L,
-        "source", "instance", Map.of("z", "last", "a", "first"), deprecated, "ERR", message);
+    String message = "first\n\tat com.example.App.run(App.java:12) \"quoted\" \\ slash \u0001 \u2713";
+    // 1_700_000_000_123_000_000L = 2023-11-14T22:13:20.123Z = 2023-11-14T17:13:20.123-05:00
+    LogCache.Envelope envelope = new LogCache.Envelope(1_700_000_000_123_000_000L,
+        "source", "instance", Map.of("source_type", "APP/PROC/WEB"), deprecated, "ERR", message);
     writer.writeEnvelope(envelope);
     writer.flush();
     assertEquals(1, writer.records());
@@ -61,18 +63,12 @@ class AppLogWriterTest {
     assertEquals(Files.size(finalPath), writer.bytes());
 
     List<String> lines = Files.readAllLines(finalPath, StandardCharsets.UTF_8);
-    assertEquals(1, lines.size());
-    JsonNode line = JSON.readTree(lines.get(0));
-    assertEquals(envelope.timestamp(), line.get("timestamp").longValue());
-    assertEquals("source", line.get("source_id").textValue());
-    assertEquals("instance", line.get("instance_id").textValue());
-    assertEquals("ERR", line.get("type").textValue());
-    assertEquals(message, line.get("message").textValue());
-    assertEquals("first", line.get("tags").get("a").textValue());
-    assertEquals("last", line.get("tags").get("z").textValue());
-    assertEquals(1, line.get("deprecated_tags").get("number").intValue());
-    assertTrue(line.get("deprecated_tags").get("enabled").booleanValue());
-    assertFalse(lines.get(0).contains("\nsecond"));
+    assertEquals(2, lines.size(), lines.toString());
+    assertEquals("2023-11-14T17:13:20.123-05:00 [APP/PROC/WEB/instance] ERR first", lines.get(0));
+    assertEquals("    at com.example.App.run(App.java:12) \"quoted\" \\ slash   \u2713",
+        lines.get(1));
+    assertFalse(lines.get(0).contains("source_id"));
+    assertFalse(lines.get(0).contains("deprecated_tags"));
 
     if (supportsPosix(appsDir)) {
       assertEquals(PosixFilePermissions.fromString("rwx------"),

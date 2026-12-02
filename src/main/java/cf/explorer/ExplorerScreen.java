@@ -74,8 +74,9 @@ final class ExplorerScreen extends ToolkitApp {
         clipboard);
     Executor worker = ForkJoinPool.commonPool();
     logPolls.setRemoveOnCancelPolicy(true);
+    Clock logsClock = Clock.systemDefaultZone();
     LogCaptureService logCaptureService = new LogCaptureService(config.appLogsDir(),
-        config.copyToClipboard(), clipboard, Clock.systemUTC(), worker, logPolls);
+        config.copyToClipboard(), clipboard, logsClock, worker, logPolls);
     Consumer<Runnable> dispatch = action -> runner().runOnRenderThread(action);
     this.state = new ShellState(
         catalog,
@@ -88,11 +89,12 @@ final class ExplorerScreen extends ToolkitApp {
             keystoreService,
             lifecycleService,
             envEditorService,
-             deletionService,
-             truststoreService,
-             guid -> LogCache.forApp(client, guid),
-             logCaptureService,
-             config.env(),
+            deletionService,
+            truststoreService,
+            guid -> LogCache.forApp(client, guid),
+            logCaptureService,
+            logsClock,
+            config.env(),
             worker,
             dispatch),
         worker,

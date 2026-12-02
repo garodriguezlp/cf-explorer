@@ -195,6 +195,28 @@ public final class ExplorerCommands {
       String envProfile,
       Executor worker,
       Consumer<Runnable> dispatch) {
+    return create(catalogPage, refreshLoader, envExportService, cfWebUrl, browserLauncher,
+        keystoreService, lifecycleService, envEditorService, deletionService, truststoreService,
+        appLogs, logCaptureService, Clock.systemDefaultZone(), envProfile, worker, dispatch);
+  }
+
+  static List<ShellCommand> create(
+      ApplicationCatalogPage catalogPage,
+      ApplicationCatalogPage.ProgressLoader refreshLoader,
+      EnvExportService envExportService,
+      String cfWebUrl,
+      BrowserLauncher browserLauncher,
+      KeystoreService keystoreService,
+      AppLifecycleService lifecycleService,
+      EnvEditorService envEditorService,
+      AppDeletionService deletionService,
+      TruststoreService truststoreService,
+      Function<String, LogCache> appLogs,
+      LogCaptureService logCaptureService,
+      Clock logsClock,
+      String envProfile,
+      Executor worker,
+      Consumer<Runnable> dispatch) {
     Objects.requireNonNull(catalogPage);
     Objects.requireNonNull(refreshLoader);
     Objects.requireNonNull(envExportService);
@@ -331,6 +353,7 @@ public final class ExplorerCommands {
     }
 
     if (appLogs != null && logCaptureService != null) {
+      Clock resolvedClock = logsClock != null ? logsClock : Clock.systemDefaultZone();
       commands.add(new ShellCommand(
           "logs",
           "Capture selected app logs from Log Cache",
@@ -343,7 +366,7 @@ public final class ExplorerCommands {
             state.openAsyncPage("Loading Log Cache metadata for " + app.name(), () -> {
               try {
                 return AppLogsPage.load(app, envProfile, appLogs.apply(app.guid()),
-                    logCaptureService, state, dispatch);
+                    logCaptureService, resolvedClock, state, dispatch);
               } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
                 throw new CompletionException(ex);

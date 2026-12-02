@@ -1,12 +1,11 @@
 package cf.explorer.logs;
 
 import cf.explorer.catalog.CloudFoundryException;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.security.auth.module.NTSystem;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -23,26 +22,24 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
 /**
- * Writes one UTF-8 NDJSON line per Log Cache envelope to an exclusively created {@code .part}
- * file and publishes it by renaming to the final profile-isolated path.
+ * Writes plain-text UTF-8 log lines (without JSON envelope wrappers) to an exclusively created
+ * {@code .part} file and publishes it by renaming to the final profile-isolated path.
  *
  * <p>The writer deliberately never follows an existing app export directory symlink, never
  * overwrites a completed file, and keeps payloads out of exception messages.
  */
 final class AppLogWriter {
-  private static final ObjectMapper JSON = new ObjectMapper();
   private static final DateTimeFormatter FILE_TIMESTAMP =
       DateTimeFormatter.ofPattern("yyyyMMddHHmmssSSS", Locale.ROOT).withZone(ZoneOffset.UTC);
   private static final Set<PosixFilePermission> PRIVATE_DIRECTORY =
@@ -56,23 +53,33 @@ final class AppLogWriter {
   private final Path partPath;
   private final Path finalPath;
   private final FileChannel channel;
+  private final ZoneId displayZone;
   private long records;
   private long bytes;
   private boolean closed;
 
-  private AppLogWriter(Path partPath, Path finalPath, FileChannel channel) {
+  private AppLogWriter(Path partPath, Path finalPath, FileChannel channel, ZoneId displayZone) {
     this.partPath = partPath;
     this.finalPath = finalPath;
     this.channel = channel;
+    this.displayZone = Objects.requireNonNull(displayZone, "displayZone");
+  }
+
+  /** Creates a private app export directory and a new {@code .part} file using UTC formatting. */
+  static AppLogWriter create(Path appsDir, String appName, String appGuid, boolean tail,
+      Instant createdAt) throws IOException {
+    return create(appsDir, appName, appGuid, tail, createdAt, ZoneOffset.UTC);
   }
 
   /**
-   * Creates a private app export directory and a new {@code .part} file for the capture. A
-   * pre-existing final or partial file is never reused or overwritten.
+   * Creates a private app export directory and a new {@code .part} file for the capture,
+   * formatting log line timestamps in {@code displayZone}. A pre-existing final or partial file is
+   * never reused or overwritten.
    */
   static AppLogWriter create(Path appsDir, String appName, String appGuid, boolean tail,
-      Instant createdAt) throws IOException {
-    Objects.requireNonNull(createdAt);
+      Instant createdAt, ZoneId displayZone) throws IOException {
+    Objects.requireNonNull(createdAt, "createdAt");
+    Objects.requireNonNull(displayZone, "displayZone");
     PrivateDirectory directory = prepareDirectory(appsDir);
     String base = fileBaseName(appName, appGuid, tail, createdAt);
     for (int attempt = 0; attempt < MAX_COLLISION_ATTEMPTS; attempt++) {
@@ -84,7 +91,7 @@ final class AppLogWriter {
       }
       try {
         FileChannel channel = openExclusive(partPath, directory);
-        return new AppLogWriter(partPath, finalPath, channel);
+        return new AppLogWriter(partPath, finalPath, channel, displayZone);
       } catch (FileAlreadyExistsException collision) {
         // Try the next timestamp-compatible suffix without touching the existing file.
       }
@@ -109,11 +116,38 @@ final class AppLogWriter {
     return bytes;
   }
 
-  /** Writes one compact JSON object followed by a newline. */
+  /** Writes one plain-text log entry (timestamp, source/type tag, and multi-line payload). */
   void writeEnvelope(LogCache.Envelope envelope) throws IOException {
-    Objects.requireNonNull(envelope);
-    byte[] line = encode(envelope);
-    ByteBuffer buffer = ByteBuffer.wrap(line);
+    Objects.requireNonNull(envelope, "envelope");
+    List<String> formatted = RecentLogsFilter.formatEnvelopeLines(envelope, displayZone);
+    writeRawLines(formatted);
+    records++;
+  }
+
+  /**
+   * Replaces the partial file contents in place on the open private channel when a safety line cap
+   * trims older matching lines before publication.
+   */
+  void replaceWithLines(List<String> cappedLines, long cappedRecordCount) throws IOException {
+    Objects.requireNonNull(cappedLines, "cappedLines");
+    channel.truncate(0);
+    channel.position(0);
+    bytes = 0;
+    records = 0;
+    writeRawLines(cappedLines);
+    records = cappedRecordCount;
+  }
+
+  private void writeRawLines(List<String> lines) throws IOException {
+    if (lines.isEmpty()) {
+      return;
+    }
+    StringBuilder joined = new StringBuilder();
+    for (String line : lines) {
+      joined.append(line).append('\n');
+    }
+    byte[] raw = joined.toString().getBytes(StandardCharsets.UTF_8);
+    ByteBuffer buffer = ByteBuffer.wrap(raw);
     while (buffer.hasRemaining()) {
       int written = channel.write(buffer);
       if (written <= 0) {
@@ -121,7 +155,6 @@ final class AppLogWriter {
       }
       bytes += written;
     }
-    records++;
   }
 
   /** Forces committed bytes so a later cancellation keeps an inspectable partial file. */
@@ -404,23 +437,5 @@ final class AppLogWriter {
         return value;
       }
     };
-  }
-
-  private static byte[] encode(LogCache.Envelope envelope) throws IOException {
-    ObjectNode node = JSON.createObjectNode();
-    node.put("timestamp", envelope.timestamp());
-    node.put("source_id", envelope.sourceId());
-    node.put("instance_id", envelope.instanceId());
-    Map<String, String> tags = envelope.tags() == null ? Map.of() : envelope.tags();
-    node.set("tags", JSON.valueToTree(tags));
-    if (envelope.deprecatedTags() != null && !envelope.deprecatedTags().isNull()) {
-      node.set("deprecated_tags", envelope.deprecatedTags());
-    }
-    node.put("type", envelope.type());
-    node.put("message", envelope.message());
-    byte[] json = JSON.writeValueAsBytes(node);
-    byte[] line = Arrays.copyOf(json, json.length + 1);
-    line[json.length] = '\n';
-    return line;
   }
 }

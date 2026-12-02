@@ -43,6 +43,8 @@
 //SOURCES logs/AppLogWriter.java
 //SOURCES logs/LogCache.java
 //SOURCES logs/LogCaptureService.java
+//SOURCES logs/LogWindow.java
+//SOURCES logs/RecentLogsFilter.java
 //SOURCES logs/RetryAfter.java
 //SOURCES logs/TailDeduplicator.java
 //SOURCES model/Activity.java
