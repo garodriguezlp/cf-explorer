@@ -70,14 +70,14 @@ Type to filter, `/` for commands, `Tab` to complete, `Esc` to go back, `Ctrl+C` 
 | `/export` | `Ctrl+E` | Write `envs/<app>-<timestamp>.env` (Raw or Normalized names), optionally fetch `TRUSTSTORE` over SSH |
 | `/keystore` | `Ctrl+K` | Decode the base64 JKS, save it with a `.password` sidecar, list certificates |
 | `/truststore` | | Download the CA truststore over CF SSH, verify, inspect, optionally convert to JKS |
-| `/logs` | | View recent logs (`5m` / `15m` / `30m` / `Full buffer`), or capture Log Cache logs (download cached / tail new) as NDJSON |
+| `/logs` | | Download Log Cache logs as plain text (`logs/apps/*.log`): bounded cached window (`5m` / `15m` / `30m` / `Full buffer`) or live tail |
 | `/open` | `Ctrl+O` | Open in Apps Manager |
 | `/start` `/stop` `/restart` `/restage` | `Ctrl+U` `Ctrl+P` `Ctrl+T` `Ctrl+G` | Confirm, then run in the background |
 | `/delete` | | Two-step confirmation (default No, then type `yes`) |
 | `/refresh` | `Ctrl+R` | Reload from CF; keeps filter and selection |
 | `/back` `/quit` | `Ctrl+B` `Ctrl+X` | Navigate / exit |
 
-**Recent logs (`/logs` → View recent logs):** choose **Last 5 minutes** (default), **Last 15 minutes**, **Last 30 minutes**, or **Full buffer** (with a size warning). Entries are filtered client-side in UTC with multi-line stack traces kept intact, rendered in your local timezone inside a scrollable viewport (capped at the last 2,000 lines), and include a notice when the Log Cache buffer starts later than the requested window. For deeper history beyond the buffer, use Splunk or the CF web app (`/open`).
+**App logs (`/logs`):** writes plain-text `.log` files (local timestamp, `[source] OUT/ERR`, and message/stack traces without JSON envelopes) to `logs/apps/` and copies the file path to the clipboard. Choosing **Download cached logs** lets you pick **Last 5 minutes** (default), **Last 15 minutes**, **Last 30 minutes**, or **Full buffer** (with a size warning), filtering entries client-side in UTC, capping output at the last 2,000 lines, and warning when the buffer starts later than the requested window. For older history beyond the buffer, use Splunk or the CF web app (`/open`).
 
 ![Keystore inspection page](docs/cf-explorer-keystore.png)
 

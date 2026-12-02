@@ -15,7 +15,6 @@ import cf.explorer.lifecycle.AppDeletionService;
 import cf.explorer.lifecycle.AppLifecycleService;
 import cf.explorer.logs.LogCache;
 import cf.explorer.logs.LogCaptureService;
-import cf.explorer.logs.RecentLogsService;
 import cf.explorer.model.ShellState;
 import cf.explorer.truststore.AppSshClient;
 import cf.explorer.truststore.TruststoreService;
@@ -75,9 +74,9 @@ final class ExplorerScreen extends ToolkitApp {
         clipboard);
     Executor worker = ForkJoinPool.commonPool();
     logPolls.setRemoveOnCancelPolicy(true);
+    Clock logsClock = Clock.systemDefaultZone();
     LogCaptureService logCaptureService = new LogCaptureService(config.appLogsDir(),
-        config.copyToClipboard(), clipboard, Clock.systemUTC(), worker, logPolls);
-    RecentLogsService recentLogsService = new RecentLogsService(Clock.systemDefaultZone());
+        config.copyToClipboard(), clipboard, logsClock, worker, logPolls);
     Consumer<Runnable> dispatch = action -> runner().runOnRenderThread(action);
     this.state = new ShellState(
         catalog,
@@ -94,7 +93,7 @@ final class ExplorerScreen extends ToolkitApp {
             truststoreService,
             guid -> LogCache.forApp(client, guid),
             logCaptureService,
-            recentLogsService,
+            logsClock,
             config.env(),
             worker,
             dispatch),

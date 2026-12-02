@@ -852,6 +852,64 @@ class LogCaptureServiceTest {
     assertNull(result.path());
   }
 
+  @Test
+  void cachedWindowFiltersInUtcFormatsLocalTimeCapsLinesAndReportsBufferTruncation()
+      throws Exception {
+    Instant nowUtc = Instant.parse("2026-12-02T20:30:00Z");
+    java.time.ZoneId newYork = java.time.ZoneId.of("America/New_York");
+    LogCaptureTestSupport.MutableClock nyClock =
+        (LogCaptureTestSupport.MutableClock) new LogCaptureTestSupport.MutableClock(nowUtc)
+            .withZone(newYork);
+
+    // 1) Buffer starts at 20:28:15Z (15:28:15 in NY), newer than 5m cutoff (20:25:00Z),
+    //    and has 7 lines total while safety cap is 5 lines.
+    long base = Instant.parse("2026-12-02T20:28:15Z").getEpochSecond() * NANOS_PER_SECOND;
+    LogCaptureTestSupport.RangeCache shortBuf = new LogCaptureTestSupport.RangeCache();
+    for (int i = 0; i < 5; i++) {
+      shortBuf.add(LogCaptureTestSupport.envelope(base + i * NANOS_PER_SECOND, "msg-" + i));
+    }
+    shortBuf.add(LogCaptureTestSupport.envelope(
+        base + 6 * NANOS_PER_SECOND, "boom\n\tat com.example.Svc.call(Svc.java:21)"));
+
+    LogCaptureService cappedService = new LogCaptureService(
+        temp.resolve("capped"), false, ClipboardSupport.system(), nyClock, worker, scheduler,
+        Duration.ofSeconds(2), 5);
+    Capture first = new Capture();
+    first.handle = cappedService.start(shortBuf, "app", "guid", LogCaptureService.Mode.CACHED,
+        LogWindow.LAST_5_MINUTES, nowUtc, Optional.empty(),
+        first.progress::add, first.results::add);
+    LogCaptureService.Result cappedResult = first.awaitResult();
+
+    assertEquals(LogCaptureService.Outcome.COMPLETE, cappedResult.outcome());
+    List<String> written = Files.readAllLines(cappedResult.path(), StandardCharsets.UTF_8);
+    assertEquals(5, written.size(), written.toString());
+    assertTrue(written.get(0).startsWith("2026-12-02T15:28:17.000-05:00 [APP/instance-1] OUT msg-2"),
+        written.get(0));
+    assertTrue(written.get(3).contains("boom"), written.get(3));
+    assertEquals("    at com.example.Svc.call(Svc.java:21)", written.get(4));
+    assertNotNull(cappedResult.coverageWarning());
+    assertTrue(cappedResult.coverageWarning().contains(
+        "Buffer starts at 15:28:15, which is later than the requested window. "
+            + "For older logs use Splunk or the CF web app."),
+        cappedResult.coverageWarning());
+    assertTrue(cappedResult.coverageWarning().contains("Capped at the last 5 of 7 matching lines"),
+        cappedResult.coverageWarning());
+
+    // 2) Buffer has only 45m-old logs -> 5m window yields NO_DATA and no truncation warning
+    long stale = nowUtc.minus(Duration.ofMinutes(45)).getEpochSecond() * NANOS_PER_SECOND;
+    LogCaptureTestSupport.RangeCache staleBuf = new LogCaptureTestSupport.RangeCache()
+        .add(LogCaptureTestSupport.envelope(stale, "stale-only"));
+    Capture second = new Capture();
+    second.handle = cappedService.start(staleBuf, "app", "guid", LogCaptureService.Mode.CACHED,
+        LogWindow.LAST_5_MINUTES, nowUtc, Optional.empty(),
+        second.progress::add, second.results::add);
+    LogCaptureService.Result emptyWindow = second.awaitResult();
+
+    assertEquals(LogCaptureService.Outcome.NO_DATA, emptyWindow.outcome());
+    assertNull(emptyWindow.path());
+    assertNull(emptyWindow.coverageWarning());
+  }
+
   private LogCaptureService cachedService(Path appsDir) {
     return cachedService(appsDir, false, text -> true);
   }
@@ -874,16 +932,32 @@ class LogCaptureServiceTest {
 
   private static List<Long> readTimestamps(Path path) throws IOException {
     List<Long> timestamps = new ArrayList<>();
-    for (String line : Files.readAllLines(path, StandardCharsets.UTF_8)) {
-      timestamps.add(JSON.readTree(line).get("timestamp").longValue());
+    for (RecentLogsFilter.LogEntry entry : RecentLogsFilter.parseText(
+        Files.readString(path, StandardCharsets.UTF_8))) {
+      timestamps.add(LogCaptureService.epochNanos(entry.timestamp()));
     }
     return timestamps;
   }
 
   private static List<String> readMessages(Path path) throws IOException {
     List<String> messages = new ArrayList<>();
-    for (String line : Files.readAllLines(path, StandardCharsets.UTF_8)) {
-      messages.add(JSON.readTree(line).get("message").textValue());
+    for (RecentLogsFilter.LogEntry entry : RecentLogsFilter.parseText(
+        Files.readString(path, StandardCharsets.UTF_8))) {
+      String rest = entry.headerAndFirstLine();
+      int closeBracket = rest.indexOf(']');
+      if (closeBracket >= 0) {
+        String afterSource = rest.substring(closeBracket + 1).stripLeading();
+        int spaceAfterType = afterSource.indexOf(' ');
+        rest = spaceAfterType >= 0 ? afterSource.substring(spaceAfterType + 1) : "";
+      }
+      if (entry.continuationLines().isEmpty()) {
+        messages.add(rest);
+      } else {
+        List<String> joined = new ArrayList<>(1 + entry.continuationLines().size());
+        joined.add(rest);
+        joined.addAll(entry.continuationLines());
+        messages.add(String.join("\n", joined));
+      }
     }
     return messages;
   }

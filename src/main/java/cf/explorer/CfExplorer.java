@@ -45,7 +45,6 @@
 //SOURCES logs/LogCaptureService.java
 //SOURCES logs/LogWindow.java
 //SOURCES logs/RecentLogsFilter.java
-//SOURCES logs/RecentLogsService.java
 //SOURCES logs/RetryAfter.java
 //SOURCES logs/TailDeduplicator.java
 //SOURCES model/Activity.java
@@ -68,8 +67,6 @@
 //SOURCES ui/ExportTruststorePage.java
 //SOURCES ui/KeystoreViewPage.java
 //SOURCES ui/LoadingView.java
-//SOURCES ui/RecentLogsPresetPage.java
-//SOURCES ui/RecentLogsViewPage.java
 //SOURCES ui/ShellView.java
 //SOURCES ui/TruststoreConvertPage.java
 //SOURCES ui/TruststorePathPage.java

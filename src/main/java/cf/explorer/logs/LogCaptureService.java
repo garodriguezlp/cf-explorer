@@ -12,9 +12,11 @@ import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Future;
@@ -28,7 +30,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Captures an application's Log Cache log envelopes into a profile-isolated UTF-8 NDJSON file.
+ * Captures an application's Log Cache log records into a profile-isolated plain-text UTF-8 file.
  *
  * <p>{@link #start} is safe to call on the render thread: file creation, HTTP reads, writes,
  * flushing, finalization, and clipboard submission run on {@code worker}. Clipboard providers are
@@ -53,12 +55,6 @@ public final class LogCaptureService {
       "Log Cache returned a full 1,000-envelope batch for a one-nanosecond interval; "
           + "the capture may be truncated.";
   private static final Duration DEFAULT_CLIPBOARD_TIMEOUT = Duration.ofSeconds(2);
-  /**
-   * One daemon-backed thread for optional path copies. A clipboard provider can block; the
-   * bounded wait keeps publication and quit handling responsive, and this single daemon thread
-   * bounds the thread cost even if a provider ignores interruption. Cancelled queued copies are
-   * removed immediately, and an idle clipboard thread is allowed to expire.
-   */
   private static final ScheduledThreadPoolExecutor CLIPBOARD_EXECUTOR =
       createClipboardExecutor();
 
@@ -69,16 +65,24 @@ public final class LogCaptureService {
   private final Executor worker;
   private final ScheduledExecutorService scheduler;
   private final Duration clipboardTimeout;
+  private final int maxCachedLines;
 
   public LogCaptureService(Path appsDir, boolean copyToClipboard, ClipboardSupport clipboard,
       Clock clock, Executor worker, ScheduledExecutorService scheduler) {
     this(appsDir, copyToClipboard, clipboard, clock, worker, scheduler,
-        DEFAULT_CLIPBOARD_TIMEOUT);
+        DEFAULT_CLIPBOARD_TIMEOUT, RecentLogsFilter.DEFAULT_MAX_LINES);
   }
 
   LogCaptureService(Path appsDir, boolean copyToClipboard, ClipboardSupport clipboard,
       Clock clock, Executor worker, ScheduledExecutorService scheduler,
       Duration clipboardTimeout) {
+    this(appsDir, copyToClipboard, clipboard, clock, worker, scheduler,
+        clipboardTimeout, RecentLogsFilter.DEFAULT_MAX_LINES);
+  }
+
+  LogCaptureService(Path appsDir, boolean copyToClipboard, ClipboardSupport clipboard,
+      Clock clock, Executor worker, ScheduledExecutorService scheduler,
+      Duration clipboardTimeout, int maxCachedLines) {
     this.appsDir = Objects.requireNonNull(appsDir, "appsDir");
     this.copyToClipboard = copyToClipboard;
     this.clipboard = Objects.requireNonNull(clipboard, "clipboard");
@@ -86,6 +90,14 @@ public final class LogCaptureService {
     this.worker = Objects.requireNonNull(worker, "worker");
     this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
     this.clipboardTimeout = Objects.requireNonNull(clipboardTimeout, "clipboardTimeout");
+    if (maxCachedLines < 1) {
+      throw new IllegalArgumentException("maxCachedLines must be >= 1");
+    }
+    this.maxCachedLines = maxCachedLines;
+  }
+
+  public int maxCachedLines() {
+    return maxCachedLines;
   }
 
   private static ScheduledThreadPoolExecutor createClipboardExecutor() {
@@ -101,19 +113,31 @@ public final class LogCaptureService {
   }
 
   /**
-   * Starts a capture. Never performs blocking work and never throws for operational failures; a
-   * failure is delivered later through {@code onResult}.
+   * Starts a capture using {@link LogWindow#FULL_BUFFER} for cached downloads. Never performs
+   * blocking work and never throws for operational failures; failures arrive via {@code onResult}.
    */
   public Handle start(LogCache cache, String appName, String appGuid, Mode mode, Instant startedAt,
       Optional<LogCache.Metadata> before, Consumer<Progress> onProgress,
+      Consumer<Result> onResult) {
+    return start(cache, appName, appGuid, mode, LogWindow.FULL_BUFFER, startedAt, before,
+        onProgress, onResult);
+  }
+
+  /**
+   * Starts a capture with an explicit {@link LogWindow} for {@link Mode#CACHED}. Never performs
+   * blocking work and never throws for operational failures; failures arrive via {@code onResult}.
+   */
+  public Handle start(LogCache cache, String appName, String appGuid, Mode mode, LogWindow window,
+      Instant startedAt, Optional<LogCache.Metadata> before, Consumer<Progress> onProgress,
       Consumer<Result> onResult) {
     Objects.requireNonNull(cache, "cache");
     Objects.requireNonNull(appName, "appName");
     Objects.requireNonNull(appGuid, "appGuid");
     Objects.requireNonNull(mode, "mode");
+    Objects.requireNonNull(window, "window");
     Objects.requireNonNull(startedAt, "startedAt");
     Objects.requireNonNull(before, "before");
-    CaptureSession session = new CaptureSession(cache, appName, appGuid, mode, startedAt,
+    CaptureSession session = new CaptureSession(cache, appName, appGuid, mode, window, startedAt,
         before, onProgress != null ? onProgress : progress -> { },
         onResult != null ? onResult : result -> { });
     session.begin();
@@ -167,11 +191,14 @@ public final class LogCaptureService {
     }
   }
 
+  private record CappedLine(String text, long envelopeId, long timestampNanos) {}
+
   private final class CaptureSession implements Handle {
     private final LogCache cache;
     private final String appName;
     private final String appGuid;
     private final Mode mode;
+    private final LogWindow window;
     private final Instant startedAt;
     private final Optional<LogCache.Metadata> before;
     private final Consumer<Progress> onProgress;
@@ -193,6 +220,13 @@ public final class LogCaptureService {
     private boolean setupDone;
     private boolean finished;
     private final Deque<Interval> pending = new ArrayDeque<>();
+    private final Deque<CappedLine> cachedTailBuffer = new ArrayDeque<>();
+    private Instant windowCutoffUtc;
+    private Instant oldestBufferedUtc;
+    private int totalMatchingLines;
+    private long envelopeSequence;
+    private String bufferWindowWarning;
+    private String lineCapWarning;
     private long cutoff;
     private long tailStart;
     private long cursor;
@@ -207,12 +241,13 @@ public final class LogCaptureService {
     private Long newestTimestamp;
 
     private CaptureSession(LogCache cache, String appName, String appGuid, Mode mode,
-        Instant startedAt, Optional<LogCache.Metadata> before, Consumer<Progress> onProgress,
-        Consumer<Result> onResult) {
+        LogWindow window, Instant startedAt, Optional<LogCache.Metadata> before,
+        Consumer<Progress> onProgress, Consumer<Result> onResult) {
       this.cache = cache;
       this.appName = appName;
       this.appGuid = appGuid;
       this.mode = mode;
+      this.window = window;
       this.startedAt = startedAt;
       this.before = before;
       this.onProgress = onProgress;
@@ -252,8 +287,6 @@ public final class LogCaptureService {
         scheduled = null;
         idle = !workerActive;
         if (!idle) {
-          // The worker may be finishing its current step and about to exit. Queue a handoff so
-          // the stop is never lost after its scheduled future has been cancelled.
           workQueued = true;
         }
       }
@@ -279,8 +312,6 @@ public final class LogCaptureService {
       try {
         worker.execute(this::runWorker);
       } catch (RuntimeException ex) {
-        // Keep workerActive owned through cleanup so racing stop/timer callbacks cannot
-        // submit a second worker. A rejected executor cannot close the writer for us.
         Thread cleanup = new Thread(() -> finish(Outcome.FAILED,
             safeFailure(ex, "Could not continue the app log capture worker.")),
             "cf-log-capture-cleanup");
@@ -338,12 +369,14 @@ public final class LogCaptureService {
 
     private void doSetup() {
       try {
-        writer = AppLogWriter.create(appsDir, appName, appGuid, mode == Mode.TAIL, startedAt);
+        writer = AppLogWriter.create(appsDir, appName, appGuid, mode == Mode.TAIL, startedAt,
+            clock.getZone());
         setupDone = true;
         emitProgress("Preparing app log capture");
         long startNanos = epochNanos(startedAt);
         if (mode == Mode.CACHED) {
           cutoff = startNanos;
+          windowCutoffUtc = window.cutoff(startedAt).orElse(null);
           pending.addLast(new Interval(0, cutoff));
         } else {
           tailStart = startNanos;
@@ -401,11 +434,16 @@ public final class LogCaptureService {
       }
     }
 
-    private void finishCachedComplete() {
+    private void finishCachedComplete() throws IOException {
       if (stopRequested) {
         finishStopped();
         return;
       }
+      if (totalMatchingLines > maxCachedLines && writer != null) {
+        applyCachedSafetyCap();
+      }
+      bufferWindowWarning = RecentLogsFilter.formatBufferTruncationNotice(
+          window, startedAt, oldestBufferedUtc, clock.getZone());
       emitProgress("Checking Log Cache for possible eviction");
       compareMetadata();
       if (stopRequested) {
@@ -413,6 +451,34 @@ public final class LogCaptureService {
         return;
       }
       finish(Outcome.COMPLETE, null);
+    }
+
+    private void applyCachedSafetyCap() throws IOException {
+      List<String> cappedLines = new ArrayList<>(cachedTailBuffer.size());
+      Set<Long> distinctEnvelopes = new HashSet<>();
+      Long cappedOldest = null;
+      Long cappedNewest = null;
+      for (CappedLine item : cachedTailBuffer) {
+        cappedLines.add(item.text());
+        distinctEnvelopes.add(item.envelopeId());
+        if (cappedOldest == null || item.timestampNanos() < cappedOldest) {
+          cappedOldest = item.timestampNanos();
+        }
+        if (cappedNewest == null || item.timestampNanos() > cappedNewest) {
+          cappedNewest = item.timestampNanos();
+        }
+      }
+      markWriting();
+      try {
+        writer.replaceWithLines(cappedLines, distinctEnvelopes.size());
+        writer.flush();
+        oldestTimestamp = cappedOldest;
+        newestTimestamp = cappedNewest;
+        lineCapWarning = RecentLogsFilter.formatLineCapNotice(
+            cappedLines.size(), totalMatchingLines, maxCachedLines);
+      } finally {
+        markIdle();
+      }
     }
 
     private void runTail() throws IOException {
@@ -499,8 +565,6 @@ public final class LogCaptureService {
       if (rows.size() >= LogCache.LIMIT) {
         if (interval.width() <= 1) {
           truncation = true;
-          // The interval cannot be split further, so the cached batch is a capped subset and
-          // cannot be represented as a complete export. Keep earlier records in the .part file.
           throw new CloudFoundryException(TRUNCATION_WARNING);
         }
         long midpoint = interval.start() + interval.width() / 2;
@@ -518,7 +582,17 @@ public final class LogCaptureService {
         writeRows(plan.toWrite());
         plan.commit();
       } else {
-        writeRows(rows);
+        List<LogCache.Envelope> matching = new ArrayList<>(rows.size());
+        for (LogCache.Envelope envelope : rows) {
+          Instant envUtc = instantOfNanos(envelope.timestamp());
+          if (oldestBufferedUtc == null || envUtc.isBefore(oldestBufferedUtc)) {
+            oldestBufferedUtc = envUtc;
+          }
+          if (windowCutoffUtc == null || !envUtc.isBefore(windowCutoffUtc)) {
+            matching.add(envelope);
+          }
+        }
+        writeRows(matching);
       }
     }
 
@@ -535,6 +609,18 @@ public final class LogCaptureService {
           }
           if (newestTimestamp == null || envelope.timestamp() > newestTimestamp) {
             newestTimestamp = envelope.timestamp();
+          }
+          if (mode == Mode.CACHED) {
+            long envId = ++envelopeSequence;
+            List<String> formatted = RecentLogsFilter.formatEnvelopeLines(
+                envelope, clock.getZone());
+            totalMatchingLines += formatted.size();
+            for (String line : formatted) {
+              cachedTailBuffer.addLast(new CappedLine(line, envId, envelope.timestamp()));
+              if (cachedTailBuffer.size() > maxCachedLines) {
+                cachedTailBuffer.removeFirst();
+              }
+            }
           }
         }
         writer.flush();
@@ -597,7 +683,6 @@ public final class LogCaptureService {
       synchronized (lock) {
         ioPhase = IoPhase.IDLE;
         httpThread = null;
-        // A cancellation interrupt is only for the HTTP read. Never let it leak into disk work.
         Thread.interrupted();
       }
     }
@@ -786,8 +871,8 @@ public final class LogCaptureService {
           future.cancel(false);
         }
       }
-      LOG.info("App log capture finished: mode={} outcome={} records={} bytes={} path={}",
-          mode, outcome, finalRecords, finalBytes, resultPath);
+      LOG.info("App log capture finished: mode={} window={} outcome={} records={} bytes={} path={}",
+          mode, window, outcome, finalRecords, finalBytes, resultPath);
       if (error != null) {
         LOG.debug("App log capture failure", error);
       }
@@ -796,6 +881,12 @@ public final class LogCaptureService {
 
     private String warning() {
       List<String> warnings = new ArrayList<>();
+      if (bufferWindowWarning != null) {
+        warnings.add(bufferWindowWarning);
+      }
+      if (lineCapWarning != null) {
+        warnings.add(lineCapWarning);
+      }
       if (truncation) {
         warnings.add(TRUNCATION_WARNING);
       }
@@ -863,9 +954,13 @@ public final class LogCaptureService {
     }
   }
 
-  private static String instantLabel(long nanos) {
+  private static Instant instantOfNanos(long nanos) {
     return Instant.ofEpochSecond(Math.floorDiv(nanos, NANOS_PER_SECOND),
-        Math.floorMod(nanos, NANOS_PER_SECOND)).toString();
+        Math.floorMod(nanos, NANOS_PER_SECOND));
+  }
+
+  private static String instantLabel(long nanos) {
+    return instantOfNanos(nanos).toString();
   }
 
   private static CloudFoundryException safeFailure(Throwable error, String fallback) {

@@ -11,7 +11,7 @@ import cf.explorer.logs.LogCaptureService.Mode;
 import cf.explorer.logs.LogCaptureService.Outcome;
 import cf.explorer.logs.LogCaptureService.Progress;
 import cf.explorer.logs.LogCaptureService.Result;
-import cf.explorer.logs.RecentLogsService;
+import cf.explorer.logs.LogWindow;
 import cf.explorer.model.Activity;
 import cf.explorer.model.ShellPage;
 import cf.explorer.model.ShellState;
@@ -28,56 +28,56 @@ import java.io.IOException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
-/** Offers recent-log viewing and capture actions for one pinned app. */
+/** Offers cached time-window downloads and live tail captures for one pinned app. */
 public final class AppLogsPage implements ShellPage {
-  private enum Action {
-    VIEW_RECENT,
-    DOWNLOAD_CACHED,
-    TAIL_NEW
-  }
-
-  private static final List<Action> ACTIONS = List.of(
-      Action.VIEW_RECENT,
-      Action.DOWNLOAD_CACHED,
-      Action.TAIL_NEW);
+  private static final List<LogWindow> WINDOWS = List.of(
+      LogWindow.LAST_5_MINUTES,
+      LogWindow.LAST_15_MINUTES,
+      LogWindow.LAST_30_MINUTES,
+      LogWindow.FULL_BUFFER);
   private static final long NANOS_PER_SECOND = 1_000_000_000L;
+  private static final DateTimeFormatter LOCAL_TIMESTAMP =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.ROOT);
   private static final Pattern NON_INLINE = Pattern.compile("\\p{Cc}|\\p{Zl}|\\p{Zp}");
 
   private final ApplicationCatalog.App app;
   private final String profile;
   private final LogCache cache;
   private final LogCaptureService service;
-  private final RecentLogsService recentLogsService;
+  private final Clock clock;
   private final Optional<LogCache.Metadata> metadata;
   private final String metadataError;
   private final ShellState shell;
   private final Consumer<Runnable> dispatch;
-  private int selectedIndex;
-  private Mode captureMode = Mode.CACHED;
+
+  private Mode selected = Mode.CACHED;
+  private boolean choosingWindow;
+  private int windowIndex;
+  private LogWindow activeWindow = LogWindow.LAST_5_MINUTES;
   private Capture capture;
   private Result result;
 
-  /** Loads advisory metadata on the worker, without making any action depend on it. */
+  /** Loads advisory metadata on the worker, without making either action depend on it. */
   public static AppLogsPage load(ApplicationCatalog.App app, String profile, LogCache cache,
       LogCaptureService service, ShellState shell, Consumer<Runnable> dispatch)
       throws InterruptedException {
-    return load(app, profile, cache, service,
-        new RecentLogsService(Clock.systemDefaultZone()), shell, dispatch);
+    return load(app, profile, cache, service, Clock.systemDefaultZone(), shell, dispatch);
   }
 
-  /** Loads advisory metadata on the worker using the supplied {@link RecentLogsService}. */
+  /** Loads advisory metadata on the worker using the supplied {@link Clock}. */
   public static AppLogsPage load(ApplicationCatalog.App app, String profile, LogCache cache,
-      LogCaptureService service, RecentLogsService recentLogsService, ShellState shell,
-      Consumer<Runnable> dispatch)
+      LogCaptureService service, Clock clock, ShellState shell, Consumer<Runnable> dispatch)
       throws InterruptedException {
-    Objects.requireNonNull(recentLogsService, "recentLogsService");
+    Objects.requireNonNull(clock, "clock");
     Optional<LogCache.Metadata> metadata = Optional.empty();
     String error = null;
     try {
@@ -85,19 +85,17 @@ public final class AppLogsPage implements ShellPage {
     } catch (IOException ex) {
       error = ErrorMessages.describe(ex);
     }
-    return new AppLogsPage(app, profile, cache, service, recentLogsService, metadata, error,
-        shell, dispatch);
+    return new AppLogsPage(app, profile, cache, service, clock, metadata, error, shell, dispatch);
   }
 
   private AppLogsPage(ApplicationCatalog.App app, String profile, LogCache cache,
-      LogCaptureService service, RecentLogsService recentLogsService,
-      Optional<LogCache.Metadata> metadata, String metadataError,
-      ShellState shell, Consumer<Runnable> dispatch) {
+      LogCaptureService service, Clock clock, Optional<LogCache.Metadata> metadata,
+      String metadataError, ShellState shell, Consumer<Runnable> dispatch) {
     this.app = app;
     this.profile = profile == null || profile.isBlank() ? "default" : profile;
     this.cache = cache;
     this.service = service;
-    this.recentLogsService = recentLogsService;
+    this.clock = clock;
     this.metadata = metadata;
     this.metadataError = metadataError;
     this.shell = shell;
@@ -110,23 +108,37 @@ public final class AppLogsPage implements ShellPage {
       if (capture != null) {
         stop(capture);
       } else if (result == null) {
-        Action action = ACTIONS.get(selectedIndex);
-        if (action == Action.VIEW_RECENT) {
-          shell.openPage(new RecentLogsPresetPage(app, profile, cache, recentLogsService, shell));
+        if (choosingWindow) {
+          choosingWindow = false;
+          begin(WINDOWS.get(windowIndex));
+        } else if (selected == Mode.CACHED) {
+          choosingWindow = true;
+          windowIndex = 0;
         } else {
-          begin(action == Action.TAIL_NEW ? Mode.TAIL : Mode.CACHED);
+          begin(LogWindow.FULL_BUFFER);
         }
       }
       return EventResult.HANDLED;
     }
     if (capture == null && result == null) {
-      if (event.isKey(KeyCode.UP)) {
-        selectedIndex = Math.max(0, selectedIndex - 1);
-        return EventResult.HANDLED;
-      }
-      if (event.isKey(KeyCode.DOWN)) {
-        selectedIndex = Math.min(ACTIONS.size() - 1, selectedIndex + 1);
-        return EventResult.HANDLED;
+      if (choosingWindow) {
+        if (event.isKey(KeyCode.UP)) {
+          windowIndex = Math.max(0, windowIndex - 1);
+          return EventResult.HANDLED;
+        }
+        if (event.isKey(KeyCode.DOWN)) {
+          windowIndex = Math.min(WINDOWS.size() - 1, windowIndex + 1);
+          return EventResult.HANDLED;
+        }
+      } else {
+        if (event.isKey(KeyCode.UP)) {
+          selected = Mode.CACHED;
+          return EventResult.HANDLED;
+        }
+        if (event.isKey(KeyCode.DOWN)) {
+          selected = Mode.TAIL;
+          return EventResult.HANDLED;
+        }
       }
     }
     return EventResult.UNHANDLED;
@@ -134,11 +146,15 @@ public final class AppLogsPage implements ShellPage {
 
   @Override
   public boolean onEscape(ShellState state) {
-    if (capture == null) {
-      return false;
+    if (capture != null) {
+      stop(capture);
+      return true;
     }
-    stop(capture);
-    return true;
+    if (choosingWindow) {
+      choosingWindow = false;
+      return true;
+    }
+    return false;
   }
 
   @Override
@@ -156,15 +172,17 @@ public final class AppLogsPage implements ShellPage {
     return capture == null ? null : capture.activity;
   }
 
-  private void begin(Mode mode) {
-    captureMode = mode;
-    Instant startedAt = Instant.now();
-    Capture next = new Capture(Activity.start(
-        mode == Mode.CACHED ? "Downloading cached logs" : "Tailing new logs"),
-        shell.deferQuit());
+  private void begin(LogWindow window) {
+    activeWindow = window;
+    Instant startedAt = clock.instant();
+    String label = selected == Mode.CACHED
+        ? "Downloading cached logs (" + window.label() + ")"
+        : "Tailing new logs";
+    Capture next = new Capture(Activity.start(label), shell.deferQuit());
     capture = next;
     try {
-      next.handle = service.start(cache, app.name(), app.guid(), mode, startedAt, metadata,
+      next.handle = service.start(cache, app.name(), app.guid(), selected, window, startedAt,
+          metadata,
           progress -> dispatch.accept(() -> update(next, progress)),
           completed -> dispatch.accept(() -> finish(next, completed)));
     } catch (RuntimeException ex) {
@@ -210,8 +228,6 @@ public final class AppLogsPage implements ShellPage {
             case FAILED -> StatusKind.ERROR;
             case NO_DATA, CANCELLED -> StatusKind.INFO;
           };
-          // This result must remain visible even if /back popped the page and the user has
-          // already started their next command. Don't replace that page or its status.
           shell.showBackgroundNotice(new BackgroundNotice(kind, oneLine(notice), path, warning));
         }
       }
@@ -230,6 +246,8 @@ public final class AppLogsPage implements ShellPage {
       renderProgress(lines, capture);
     } else if (result != null) {
       renderResult(lines, result);
+    } else if (choosingWindow) {
+      renderWindowChoices(lines);
     } else {
       renderChoices(lines);
     }
@@ -242,8 +260,8 @@ public final class AppLogsPage implements ShellPage {
       LogCache.Metadata meta = metadata.get();
       Instant oldest = instant(meta.oldestTimestamp());
       Instant newest = instant(meta.newestTimestamp());
-      lines.add(line("Advertised oldest: " + oldest));
-      lines.add(line("Advertised newest: " + newest));
+      lines.add(line("Advertised oldest: " + formatLocal(oldest)));
+      lines.add(line("Advertised newest: " + formatLocal(newest)));
       lines.add(line("Span: " + Duration.between(oldest, newest) + "   |   "
           + meta.count() + " logs + metrics"));
     } else {
@@ -251,17 +269,35 @@ public final class AppLogsPage implements ShellPage {
           : "Cache metadata unavailable: " + metadataError).fg(Color.LIGHT_YELLOW));
     }
     lines.add(line("Cache contents can change; older logs may already be gone.").dim());
-    lines.add(option(Action.VIEW_RECENT, "View recent logs (bounded time window)"));
-    lines.add(option(Action.DOWNLOAD_CACHED, "Download cached logs"));
-    lines.add(option(Action.TAIL_NEW, "Tail new logs (no prior history)"));
-    lines.add(line("For older logs beyond the buffer, use Splunk or the CF web app (/open).")
-        .dim());
-    lines.add(line("Up/Down + Enter to select   |   Esc back").dim());
+    lines.add(option(Mode.CACHED, "Download cached logs"));
+    lines.add(option(Mode.TAIL, "Tail new logs (no prior history)"));
+    lines.add(footerHint());
+    lines.add(line("Up/Down + Enter to capture   |   Esc back").dim());
   }
 
-  private Element option(Action action, String label) {
-    return ACTIONS.get(selectedIndex) == action
-        ? line("> " + label).fg(Color.LIGHT_CYAN).bold()
+  private void renderWindowChoices(List<Element> lines) {
+    LogWindow current = WINDOWS.get(windowIndex);
+    lines.add(line("Choose a time window to download:"));
+    for (int i = 0; i < WINDOWS.size(); i++) {
+      LogWindow preset = WINDOWS.get(i);
+      lines.add(i == windowIndex
+          ? line("> " + preset.selectorLabel()).fg(Color.LIGHT_CYAN).bold()
+          : line("  " + preset.selectorLabel()));
+    }
+    if (current.isFullBuffer()) {
+      lines.add(line("Warning: Full buffer fetches the entire Log Cache buffer, which may be "
+          + "large and slow on busy apps.").fg(Color.LIGHT_YELLOW).bold());
+    } else {
+      lines.add(line(String.format(Locale.ROOT,
+          "Quick-reference download (capped at the last %,d lines).",
+          service.maxCachedLines())).dim());
+    }
+    lines.add(footerHint());
+    lines.add(line("Up/Down + Enter to download   |   Esc back").dim());
+  }
+
+  private Element option(Mode mode, String label) {
+    return selected == mode ? line("> " + label).fg(Color.LIGHT_CYAN).bold()
         : line("  " + label);
   }
 
@@ -274,12 +310,14 @@ public final class AppLogsPage implements ShellPage {
     lines.add(stats(progress == null ? 0 : progress.records(),
         progress == null ? 0 : progress.bytes()));
     lines.add(line("Destination: " + (progress == null || progress.path() == null
-        ? "Preparing…" : progress.path())));
-    if (captureMode == Mode.TAIL) {
+        ? "Preparing\u2026" : progress.path())));
+    if (selected == Mode.TAIL) {
       Instant lastPoll = progress == null ? null : progress.lastSuccessfulPoll();
-      lines.add(line("Last successful poll: " + (lastPoll == null ? "Not yet" : lastPoll)));
+      lines.add(line("Last successful poll: "
+          + (lastPoll == null ? "Not yet" : formatLocal(lastPoll))));
       lines.add(line("Enter, Esc, /back, or quit to stop").dim());
     } else {
+      lines.add(line("Window: " + activeWindow.label()));
       lines.add(line("Enter or Esc to cancel").dim());
     }
   }
@@ -293,8 +331,8 @@ public final class AppLogsPage implements ShellPage {
     lines.add(line(summary(completed)).fg(color).bold());
     lines.add(stats(completed.records(), completed.bytes()));
     if (completed.oldestTimestamp() != null && completed.newestTimestamp() != null) {
-      lines.add(line("Captured oldest: " + instant(completed.oldestTimestamp())));
-      lines.add(line("Captured newest: " + instant(completed.newestTimestamp())));
+      lines.add(line("Captured oldest: " + formatLocal(instant(completed.oldestTimestamp()))));
+      lines.add(line("Captured newest: " + formatLocal(instant(completed.newestTimestamp()))));
     }
     if (completed.path() != null) {
       lines.add(line("File: " + completed.path()));
@@ -306,26 +344,40 @@ public final class AppLogsPage implements ShellPage {
       lines.add(line("Saved the file, but copying its path to the clipboard failed.")
           .fg(Color.LIGHT_YELLOW));
     }
+    lines.add(footerHint());
     lines.add(line("Esc or /back to return").dim());
   }
 
   private String summary(Result completed) {
     return switch (completed.outcome()) {
-      case COMPLETE -> captureMode == Mode.CACHED
-          ? "Downloaded available cached logs" : "Stopped tailing; saved captured logs";
-      case NO_DATA -> "No log records captured. No completed export.";
+      case COMPLETE -> selected == Mode.CACHED
+          ? "Downloaded available cached logs (" + activeWindow.label() + ")"
+          : "Stopped tailing; saved captured logs";
+      case NO_DATA -> selected == Mode.CACHED
+          ? activeWindow.emptyMessage() + " No completed export."
+          : "No log records captured. No completed export.";
       case CANCELLED -> "App log capture cancelled";
       case FAILED -> "App log capture failed" + (completed.error() == null ? "."
           : ": " + ErrorMessages.describe(completed.error()));
     };
   }
 
+  private static Element footerHint() {
+    return line("For older logs beyond the buffer, use Splunk or the CF web app (/open).").dim();
+  }
+
   private static Element stats(long records, long bytes) {
     return line("Records written: " + records + "   |   Bytes: " + bytes);
   }
 
+  private String formatLocal(Instant instant) {
+    return LOCAL_TIMESTAMP.withZone(clock.getZone()).format(instant);
+  }
+
   private static Instant instant(long nanos) {
-    return Instant.ofEpochSecond(nanos / NANOS_PER_SECOND, nanos % NANOS_PER_SECOND);
+    return Instant.ofEpochSecond(
+        Math.floorDiv(nanos, NANOS_PER_SECOND),
+        Math.floorMod(nanos, NANOS_PER_SECOND));
   }
 
   private static TextElement line(String value) {

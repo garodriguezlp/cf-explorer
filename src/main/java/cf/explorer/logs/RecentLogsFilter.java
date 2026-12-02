@@ -18,10 +18,10 @@ import java.util.regex.Pattern;
 
 /**
  * Client-side parser, multi-line attacher, UTC time-window filter, line capper, and local-timezone
- * formatter for recent Cloud Foundry logs.
+ * plain-text formatter for Cloud Foundry logs.
  */
 public final class RecentLogsFilter {
-  /** Configurable safety cap on rendered lines after time-window filtering. */
+  /** Configurable safety cap on lines written for a recent-log download after window filtering. */
   public static final int DEFAULT_MAX_LINES = 2_000;
 
   private static final long NANOS_PER_SECOND = 1_000_000_000L;
@@ -76,7 +76,7 @@ public final class RecentLogsFilter {
     }
   }
 
-  /** Filtered, capped, and display-formatted recent log result. */
+  /** Filtered, capped, and plain-text formatted recent log result. */
   public record FilteredLogs(
       LogWindow window,
       List<String> lines,
@@ -197,6 +197,54 @@ public final class RecentLogsFilter {
     return new LogEntry(timestamp, headerAndFirst, continuations);
   }
 
+  /** Formats one {@link LogCache.Envelope} as plain-text lines in {@code displayZone}. */
+  public static List<String> formatEnvelopeLines(LogCache.Envelope envelope, ZoneId displayZone) {
+    return formatEntryLines(fromEnvelope(envelope), displayZone);
+  }
+
+  /** Formats one {@link LogEntry} (timestamped first line + continuations) in {@code displayZone}. */
+  public static List<String> formatEntryLines(LogEntry entry, ZoneId displayZone) {
+    Objects.requireNonNull(entry, "entry");
+    Objects.requireNonNull(displayZone, "displayZone");
+    String ts = LOCAL_DISPLAY_TIMESTAMP.withZone(displayZone).format(entry.timestamp());
+    String first = entry.headerAndFirstLine().isEmpty()
+        ? ts
+        : ts + " " + entry.headerAndFirstLine();
+    if (entry.continuationLines().isEmpty()) {
+      return List.of(first);
+    }
+    List<String> out = new ArrayList<>(1 + entry.continuationLines().size());
+    out.add(first);
+    out.addAll(entry.continuationLines());
+    return List.copyOf(out);
+  }
+
+  /**
+   * Builds the truncation notice when {@code oldestBufferedUtc} is newer than the window cutoff,
+   * formatting the buffer start time in {@code displayZone}. Returns {@code null} otherwise.
+   */
+  public static String formatBufferTruncationNotice(
+      LogWindow window, Instant nowUtc, Instant oldestBufferedUtc, ZoneId displayZone) {
+    Objects.requireNonNull(window, "window");
+    Objects.requireNonNull(nowUtc, "nowUtc");
+    Objects.requireNonNull(displayZone, "displayZone");
+    Instant cutoffUtc = window.cutoff(nowUtc).orElse(null);
+    if (cutoffUtc == null || oldestBufferedUtc == null || !oldestBufferedUtc.isAfter(cutoffUtc)) {
+      return null;
+    }
+    String localStart = LOCAL_BUFFER_START_TIME.withZone(displayZone).format(oldestBufferedUtc);
+    return "Buffer starts at " + localStart
+        + ", which is later than the requested window. For older logs use Splunk or the CF web app.";
+  }
+
+  /** Builds the safety-cap notice when {@code totalMatchingLines > maxLines}. */
+  public static String formatLineCapNotice(int keptLines, int totalMatchingLines, int maxLines) {
+    int omitted = Math.max(0, totalMatchingLines - keptLines);
+    return String.format(Locale.ROOT,
+        "Capped at the last %,d of %,d matching lines (%,d older lines omitted by the %,d-line safety cap).",
+        keptLines, totalMatchingLines, omitted, maxLines);
+  }
+
   /** Convenience pipeline that parses raw text and applies window filtering and the default cap. */
   public static FilteredLogs filterText(
       String rawText, LogWindow window, Instant nowUtc, ZoneId displayZone) {
@@ -212,22 +260,6 @@ public final class RecentLogsFilter {
   /** Filters entries by UTC window, formats timestamps in {@code displayZone}, and caps lines. */
   public static FilteredLogs filter(
       List<LogEntry> entries, LogWindow window, Instant nowUtc, ZoneId displayZone, int maxLines) {
-    return filter(entries, window, nowUtc, displayZone, maxLines, null, false);
-  }
-
-  /**
-   * Filters entries by UTC window, formats timestamps in {@code displayZone}, checks buffer-start
-   * truncation against {@code knownOldestBufferedUtc} (or the earliest entry), and caps output to
-   * the last {@code maxLines} lines.
-   */
-  public static FilteredLogs filter(
-      List<LogEntry> entries,
-      LogWindow window,
-      Instant nowUtc,
-      ZoneId displayZone,
-      int maxLines,
-      Instant knownOldestBufferedUtc,
-      boolean upstreamCapped) {
     Objects.requireNonNull(entries, "entries");
     Objects.requireNonNull(window, "window");
     Objects.requireNonNull(nowUtc, "nowUtc");
@@ -236,7 +268,7 @@ public final class RecentLogsFilter {
       throw new IllegalArgumentException("maxLines must be >= 1");
     }
 
-    Instant oldestBuffered = knownOldestBufferedUtc;
+    Instant oldestBuffered = null;
     for (LogEntry entry : entries) {
       if (oldestBuffered == null || entry.timestamp().isBefore(oldestBuffered)) {
         oldestBuffered = entry.timestamp();
@@ -244,52 +276,31 @@ public final class RecentLogsFilter {
     }
 
     Instant cutoffUtc = window.cutoff(nowUtc).orElse(null);
-    DateTimeFormatter tsFormatter = LOCAL_DISPLAY_TIMESTAMP.withZone(displayZone);
     List<String> expanded = new ArrayList<>();
     for (LogEntry entry : entries) {
       if (cutoffUtc == null || !entry.timestamp().isBefore(cutoffUtc)) {
-        String ts = tsFormatter.format(entry.timestamp());
-        String first = entry.headerAndFirstLine().isEmpty()
-            ? ts
-            : ts + " " + entry.headerAndFirstLine();
-        expanded.add(first);
-        expanded.addAll(entry.continuationLines());
+        expanded.addAll(formatEntryLines(entry, displayZone));
       }
     }
 
     int totalMatchingLines = expanded.size();
-    boolean cappedByCount = totalMatchingLines > maxLines;
-    List<String> keptLines = cappedByCount
+    boolean capped = totalMatchingLines > maxLines;
+    List<String> keptLines = capped
         ? List.copyOf(expanded.subList(totalMatchingLines - maxLines, totalMatchingLines))
         : List.copyOf(expanded);
-    boolean lineCapTruncated = cappedByCount || (upstreamCapped && !keptLines.isEmpty());
-    int omitted = cappedByCount ? totalMatchingLines - maxLines : 0;
+    int omitted = capped ? totalMatchingLines - maxLines : 0;
 
-    String bufferTruncationNotice = null;
-    if (cutoffUtc != null && oldestBuffered != null && oldestBuffered.isAfter(cutoffUtc)) {
-      String localStart = LOCAL_BUFFER_START_TIME.withZone(displayZone).format(oldestBuffered);
-      bufferTruncationNotice = "Buffer starts at " + localStart
-          + ", which is later than the requested window. For older logs use Splunk or the CF web app.";
-    }
-
-    String lineCapNotice = null;
-    if (lineCapTruncated) {
-      if (upstreamCapped) {
-        lineCapNotice = String.format(Locale.ROOT,
-            "Showing the last %,d lines; older matching lines were omitted by the %,d-line safety cap.",
-            keptLines.size(), maxLines);
-      } else {
-        lineCapNotice = String.format(Locale.ROOT,
-            "Showing the last %,d of %,d matching lines (%,d older lines omitted by the %,d-line safety cap).",
-            keptLines.size(), totalMatchingLines, omitted, maxLines);
-      }
-    }
+    String bufferTruncationNotice =
+        formatBufferTruncationNotice(window, nowUtc, oldestBuffered, displayZone);
+    String lineCapNotice = capped
+        ? formatLineCapNotice(keptLines.size(), totalMatchingLines, maxLines)
+        : null;
 
     return new FilteredLogs(
         window,
         keptLines,
         totalMatchingLines,
-        lineCapTruncated,
+        capped,
         omitted,
         oldestBuffered,
         cutoffUtc,
