@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -19,6 +20,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -45,6 +47,8 @@ public final class CloudFoundryCatalogClient {
   private static final ObjectMapper JSON = new ObjectMapper();
   private static final long DEFAULT_TOKEN_TTL_SECONDS = 300L;
   private static final long TOKEN_REFRESH_BUFFER_SECONDS = 30L;
+  private static final int LOG_CACHE_ENVELOPE_LIMIT = 1000;
+  private static final String LOG_CACHE_ENVELOPE_TYPE = "LOG";
 
   private static final String DISABLE_HOSTNAME_VERIFICATION =
       "jdk.internal.httpclient.disableHostnameVerification";
@@ -119,6 +123,54 @@ public final class CloudFoundryCatalogClient {
 
   /** Response from {@code GET /v3/apps/:guid/ssh_enabled}. */
   public record SshEnabled(boolean enabled, String reason) {}
+
+  /**
+   * Opaque handle to the Log Cache service advertised by the Cloud Controller root.
+   *
+   * <p>Instances are created by {@link #discoverLogCacheEndpoint()} and stay bound to the client
+   * that created them, so Log Cache traffic can never be redirected to a caller-supplied
+   * destination. The advertised URL itself never leaves this class.
+   */
+  public static final class LogCacheEndpoint {
+    private final CloudFoundryCatalogClient owner;
+    private final URI base;
+
+    private LogCacheEndpoint(CloudFoundryCatalogClient owner, URI base) {
+      this.owner = owner;
+      this.base = base;
+    }
+  }
+
+  /**
+   * A transient answer from the Cloud Controller root that may succeed on a later attempt.
+   *
+   * <p>Only HTTP 429 and 5xx answers are transient. Authentication and authorization failures
+   * stay terminal and are reported as {@link CloudFoundryException} instead.
+   */
+  public static final class TransientResponseException extends IOException {
+    private final String retryAfter;
+
+    TransientResponseException(int status, String retryAfter, String operation) {
+      super(operation + " failed (HTTP " + status + ").");
+      this.retryAfter = retryAfter;
+    }
+
+    /** The raw {@code Retry-After} header value, or {@code null}. Never shown to users. */
+    public String retryAfter() {
+      return retryAfter;
+    }
+  }
+
+  /**
+   * The kind of authorized request, which decides the answer format the client asks for and how a
+   * transient UAA answer is reported.
+   */
+  private enum RequestKind {
+    /** A Cloud Controller request: unchanged request and error behavior. */
+    CLOUD_CONTROLLER,
+    /** A Log Cache request: asks for JSON and may retry a transient UAA answer. */
+    LOG_CACHE
+  }
 
   public CloudFoundryCatalogClient(String uaaUrl, String apiUrl, String username, String password) {
     this(uaaUrl, apiUrl, username, password, false);
@@ -463,6 +515,120 @@ public final class CloudFoundryCatalogClient {
   }
 
   /**
+   * Discovers the Log Cache service advertised by the Cloud Controller root ({@code GET /}).
+   *
+   * <p>The advertised link must be an absolute HTTP(S) URI with a host and without embedded user
+   * information, query, or fragment; a path prefix is preserved. No hostname is guessed, no
+   * redirect is followed, and no other service is contacted. The returned handle stays bound to
+   * this client instance and to the configured UAA.
+   */
+  public LogCacheEndpoint discoverLogCacheEndpoint() throws IOException, InterruptedException {
+    HttpResponse<String> response = sendAuthorizedTo(apiUrl, "GET", "/", null,
+        "Fetch Log Cache endpoint", RequestKind.LOG_CACHE);
+    int status = response.statusCode();
+    if (status == 429 || status >= 500) {
+      throw new TransientResponseException(status,
+          response.headers().firstValue("Retry-After").orElse(null), "Log Cache discovery");
+    }
+    if (status == 401 || status == 403) {
+      throw new CloudFoundryException("The Cloud Controller root request was rejected (HTTP "
+          + status + "). Check the username, password, and URLs.");
+    }
+    if (status < 200 || status >= 300) {
+      throw new CloudFoundryException("Log Cache is unavailable: the Cloud Controller root request "
+          + "failed (HTTP " + status + ").");
+    }
+    JsonNode root = parseJsonResponse(response, "Fetch Log Cache endpoint");
+    String href = optionalNonBlank(root.path("links").path("log_cache"), "href");
+    if (href == null) {
+      throw new CloudFoundryException("Log Cache is unavailable: the foundation does not advertise "
+          + "a Log Cache endpoint.");
+    }
+    URI base = logCacheBaseUri(href);
+    LOG.info("Discovered Log Cache endpoint from GET /: host={} pathPrefixPresent={}",
+        base.getHost(), !base.getPath().isEmpty());
+    return new LogCacheEndpoint(this, base);
+  }
+
+  /** Sends an authenticated {@code GET} to {@code <log-cache>/api/v1/meta}. */
+  public HttpResponse<String> getLogCacheMeta(LogCacheEndpoint endpoint)
+      throws IOException, InterruptedException {
+    return sendLogCacheGet(endpoint, "/api/v1/meta");
+  }
+
+  /**
+   * Sends an authenticated {@code GET} to {@code <log-cache>/api/v1/read/<sourceId>} for log
+   * envelopes in {@code [start, end)}.
+   *
+   * <p>The request asks for {@code LOG} envelopes only and for the documented maximum of 1,000
+   * envelopes; the caller cannot widen the filter or the limit.
+   *
+   * @param endpoint endpoint handle created by {@link #discoverLogCacheEndpoint()}
+   * @param sourceId Log Cache source ID, typically the app GUID
+   * @param start inclusive start timestamp in Unix nanoseconds
+   * @param end exclusive end timestamp in Unix nanoseconds
+   */
+  public HttpResponse<String> getLogCacheRead(LogCacheEndpoint endpoint, String sourceId,
+      long start, long end) throws IOException, InterruptedException {
+    Objects.requireNonNull(sourceId);
+    if (sourceId.isBlank()) {
+      throw new IllegalArgumentException("Source ID must not be blank");
+    }
+    String encoded = URLEncoder.encode(sourceId, StandardCharsets.UTF_8).replace("+", "%20");
+    String path = "/api/v1/read/" + encoded
+        + "?envelope_types=" + LOG_CACHE_ENVELOPE_TYPE
+        + "&limit=" + LOG_CACHE_ENVELOPE_LIMIT
+        + "&start_time=" + start
+        + "&end_time=" + end;
+    return sendLogCacheGet(endpoint, path);
+  }
+
+  private HttpResponse<String> sendLogCacheGet(LogCacheEndpoint endpoint, String path)
+      throws IOException, InterruptedException {
+    if (endpoint == null || endpoint.owner != this) {
+      throw new IllegalArgumentException("Log Cache endpoint was not created by this client");
+    }
+    return sendAuthorizedTo(endpoint.base.toString(), "GET", path, null, "Log Cache request",
+        RequestKind.LOG_CACHE);
+  }
+
+  private static URI logCacheBaseUri(String href) throws CloudFoundryException {
+    URI parsed;
+    try {
+      parsed = new URI(href);
+    } catch (URISyntaxException ex) {
+      throw new CloudFoundryException("Invalid Log Cache endpoint advertised by the foundation.");
+    }
+    String scheme = parsed.getScheme();
+    if (parsed.isOpaque() || scheme == null
+        || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))) {
+      throw new CloudFoundryException("Invalid Log Cache endpoint advertised by the foundation.");
+    }
+    String authority = parsed.getRawAuthority();
+    if (authority == null || authority.isBlank() || authority.indexOf('@') >= 0
+        || parsed.getRawUserInfo() != null) {
+      throw new CloudFoundryException("Invalid Log Cache endpoint advertised by the foundation.");
+    }
+    String host = parsed.getHost();
+    if (host == null || host.isBlank() || parsed.getPort() == 0 || parsed.getPort() > 65535) {
+      throw new CloudFoundryException("Invalid Log Cache endpoint advertised by the foundation.");
+    }
+    if (parsed.getRawQuery() != null || parsed.getRawFragment() != null) {
+      throw new CloudFoundryException("Invalid Log Cache endpoint advertised by the foundation.");
+    }
+    String path = parsed.getRawPath() == null ? "" : parsed.getRawPath();
+    while (path.endsWith("/")) {
+      path = path.substring(0, path.length() - 1);
+    }
+    StringBuilder base = new StringBuilder(scheme.toLowerCase(Locale.ROOT))
+        .append("://").append(authority);
+    if (!path.isEmpty()) {
+      base.append(path);
+    }
+    return URI.create(base.toString());
+  }
+
+  /**
    * Requests a single-use SSH authorization code from UAA via
    * {@code GET /oauth/authorize?response_type=code&client_id=<oauthClient>}.
    */
@@ -677,6 +843,18 @@ public final class CloudFoundryCatalogClient {
   }
 
   private String accessToken(boolean forceRefresh) throws IOException, InterruptedException {
+    return accessToken(forceRefresh, RequestKind.CLOUD_CONTROLLER);
+  }
+
+  /**
+   * Returns a bearer token, reusing the synchronized token cache and the refresh-once behavior.
+   *
+   * @param kind {@link RequestKind#LOG_CACHE} reports a transient UAA answer as
+   *     {@link TransientResponseException} so the caller may retry it; every other kind keeps the
+   *     existing terminal behavior
+   */
+  private String accessToken(boolean forceRefresh, RequestKind kind)
+      throws IOException, InterruptedException {
     if (!forceRefresh && cachedToken != null && System.currentTimeMillis() < tokenExpiresAtMillis) {
       return cachedToken;
     }
@@ -691,8 +869,13 @@ public final class CloudFoundryCatalogClient {
           .timeout(Duration.ofSeconds(30))
           .header("Content-Type", "application/x-www-form-urlencoded")
           .POST(HttpRequest.BodyPublishers.ofString(form)).build();
-      JsonNode response = parseJsonResponse(
-          http.send(tokenRequest, form, "UAA token request"), "UAA token request");
+      HttpResponse<String> tokenResponse = http.send(tokenRequest, form, "UAA token request");
+      if (kind == RequestKind.LOG_CACHE
+          && (tokenResponse.statusCode() == 429 || tokenResponse.statusCode() >= 500)) {
+        throw new TransientResponseException(tokenResponse.statusCode(),
+            tokenResponse.headers().firstValue("Retry-After").orElse(null), "UAA token request");
+      }
+      JsonNode response = parseJsonResponse(tokenResponse, "UAA token request");
       String token = required(response, "access_token");
       long expiresIn = response.path("expires_in").isIntegralNumber()
           ? response.path("expires_in").asLong() : DEFAULT_TOKEN_TTL_SECONDS;
@@ -716,14 +899,27 @@ public final class CloudFoundryCatalogClient {
 
   private HttpResponse<String> sendAuthorizedTo(String baseUrl, String method, String path,
       String jsonBody, String operation) throws IOException, InterruptedException {
-    String token = accessToken(false);
+    return sendAuthorizedTo(baseUrl, method, path, jsonBody, operation,
+        RequestKind.CLOUD_CONTROLLER);
+  }
+
+  /**
+   * Sends an authorized request and refreshes the UAA token once when the service answers 401.
+   *
+   * @param kind the kind of request, which decides the answer format the client asks for and how a
+   *     transient UAA answer is reported
+   */
+  private HttpResponse<String> sendAuthorizedTo(String baseUrl, String method, String path,
+      String jsonBody, String operation, RequestKind kind) throws IOException, InterruptedException {
+    String token = accessToken(false, kind);
     HttpResponse<String> response = http.send(
-        authorizedRequest(baseUrl, method, path, jsonBody, token), jsonBody, operation);
+        authorizedRequest(baseUrl, method, path, jsonBody, token, kind), jsonBody, operation);
     if (response.statusCode() == 401) {
       LOG.info("Received HTTP 401 on {} {}; refreshing UAA token and retrying", method, path);
-      String refreshed = accessToken(true);
+      String refreshed = accessToken(true, kind);
       response = http.send(
-          authorizedRequest(baseUrl, method, path, jsonBody, refreshed), jsonBody, operation);
+          authorizedRequest(baseUrl, method, path, jsonBody, refreshed, kind), jsonBody,
+          operation);
     }
     return response;
   }
@@ -770,9 +966,22 @@ public final class CloudFoundryCatalogClient {
 
   private HttpRequest authorizedRequest(String baseUrl, String method, String path, String jsonBody,
       String token) {
+    return authorizedRequest(baseUrl, method, path, jsonBody, token, RequestKind.CLOUD_CONTROLLER);
+  }
+
+  /**
+   * Builds an authorized request.
+   *
+   * @param kind the kind of request; only {@link RequestKind#LOG_CACHE} asks for a JSON answer
+   */
+  private HttpRequest authorizedRequest(String baseUrl, String method, String path, String jsonBody,
+      String token, RequestKind kind) {
     HttpRequest.Builder builder = HttpRequest.newBuilder(uri(baseUrl, path))
         .timeout(Duration.ofSeconds(30))
         .header("Authorization", "Bearer " + token);
+    if (kind == RequestKind.LOG_CACHE) {
+      builder.header("Accept", "application/json");
+    }
     if ("GET".equals(method)) {
       builder.GET();
     } else if (jsonBody == null || jsonBody.isEmpty()) {

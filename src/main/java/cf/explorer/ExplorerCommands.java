@@ -14,6 +14,8 @@ import cf.explorer.keystore.KeystoreService;
 import cf.explorer.lifecycle.AppDeletionService;
 import cf.explorer.lifecycle.AppLifecycleService;
 import cf.explorer.lifecycle.AppLifecycleService.Operation;
+import cf.explorer.logs.LogCache;
+import cf.explorer.logs.LogCaptureService;
 import cf.explorer.model.Activity;
 import cf.explorer.model.ShellCommand;
 import cf.explorer.model.ShellCommands;
@@ -22,6 +24,7 @@ import cf.explorer.model.ShellState;
 import cf.explorer.truststore.TruststoreConverter;
 import cf.explorer.truststore.TruststoreService;
 import cf.explorer.ui.AppDeletePage;
+import cf.explorer.ui.AppLogsPage;
 import cf.explorer.ui.ApplicationCatalogPage;
 import cf.explorer.ui.EnvEditorPage;
 import cf.explorer.ui.EnvExportPage;
@@ -51,6 +54,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
@@ -167,6 +171,27 @@ public final class ExplorerCommands {
       EnvEditorService envEditorService,
       AppDeletionService deletionService,
       TruststoreService truststoreService,
+      String envProfile,
+      Executor worker,
+      Consumer<Runnable> dispatch) {
+    return create(catalogPage, refreshLoader, envExportService, cfWebUrl, browserLauncher,
+        keystoreService, lifecycleService, envEditorService, deletionService, truststoreService,
+        null, null, envProfile, worker, dispatch);
+  }
+
+  static List<ShellCommand> create(
+      ApplicationCatalogPage catalogPage,
+      ApplicationCatalogPage.ProgressLoader refreshLoader,
+      EnvExportService envExportService,
+      String cfWebUrl,
+      BrowserLauncher browserLauncher,
+      KeystoreService keystoreService,
+      AppLifecycleService lifecycleService,
+      EnvEditorService envEditorService,
+      AppDeletionService deletionService,
+      TruststoreService truststoreService,
+      Function<String, LogCache> appLogs,
+      LogCaptureService logCaptureService,
       String envProfile,
       Executor worker,
       Consumer<Runnable> dispatch) {
@@ -302,6 +327,28 @@ public final class ExplorerCommands {
               return;
             }
             beginTruststore(app, truststoreService, envProfile, state);
+          }));
+    }
+
+    if (appLogs != null && logCaptureService != null) {
+      commands.add(new ShellCommand(
+          "logs",
+          "Capture selected app logs from Log Cache",
+          state -> state.selected(ApplicationCatalog.App.class) != null,
+          state -> {
+            ApplicationCatalog.App app = state.selected(ApplicationCatalog.App.class);
+            if (app == null) {
+              return;
+            }
+            state.openAsyncPage("Loading Log Cache metadata for " + app.name(), () -> {
+              try {
+                return AppLogsPage.load(app, envProfile, appLogs.apply(app.guid()),
+                    logCaptureService, state, dispatch);
+              } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new CompletionException(ex);
+              }
+            }, true);
           }));
     }
 

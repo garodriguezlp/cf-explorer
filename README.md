@@ -4,8 +4,8 @@ An interactive terminal browser for Cloud Foundry. Filter every application acro
 your organizations and spaces, start, stop, restart, or restage apps in the
 background, interactively inspect and edit an app's environment variables, export an
 app's environment to a `.env` file, decode and inspect its JKS keystore, download and
-inspect its container CA truststore over CF SSH, or open it in Apps Manager, all from
-one command-driven screen.
+inspect its container CA truststore over CF SSH, capture its Log Cache logs, or
+open it in Apps Manager, all from one command-driven screen.
 
 ![cf-explorer catalog with command suggestions](docs/cf-explorer-catalog.png)
 
@@ -85,6 +85,7 @@ command view lists each command's shortcut.
 | `/export` | `Ctrl+E` | An app is selected | Lets you choose **Raw** (keep original names) or **Normalized** (convert invalid shell names to Spring-style env vars), optionally downloads the app's `TRUSTSTORE` over SSH and writes its local path into the file, writes `envs/<app>-<timestamp>.env`, and copies the path to the clipboard |
 | `/keystore` | `Ctrl+K` | An app is selected | Decodes the base64 JKS and password variables, writes `keystores/<app>-<timestamp>.jks` and its `.jks.password` sidecar, copies the JKS path, and lists each certificate's subject, issuer, and validity |
 | `/truststore` | | An app is selected | Checks CF SSH access and the app's `TRUSTSTORE` environment variable (prompting for a remote path if absent or invalid), downloads and SHA-256 verifies it over CF SSH into `certs/<app>-<timestamp>-<basename>`, copies the PEM path, optionally converts it to a password-protected `.jks` with a `.jks.password` sidecar, and inspects each X.509 certificate |
+| `/logs` | | An app is selected | Captures the app's Log Cache logs without starting or stopping it: **Download cached logs** (default) or **Tail new logs**, writes UTF-8 NDJSON under `logs/apps/`, and copies the final path to the clipboard |
 | `/open` | `Ctrl+O` | An app is selected | Opens the app in Apps Manager; prints the URL if no browser is available |
 | `/start` | `Ctrl+U` | Selected app is not `STARTED` | Prompts for confirmation, starts the app in the background, and updates the catalog and cache |
 | `/stop` | `Ctrl+P` | Selected app is not `STOPPED` | Prompts for confirmation, stops the app in the background, and updates the catalog and cache |
@@ -163,6 +164,71 @@ export—the `.env` file is written without `TRUSTSTORE` and the result page not
 
 ![Keystore inspection page](docs/cf-explorer-keystore.png)
 
+### Capturing app logs (`/logs`)
+
+`/logs` captures an app's Log Cache logs without starting or stopping the app. It
+pins the selected app's GUID and profile when it starts, so a redeployment never
+silently retargets the capture to another app.
+
+After loading the cache metadata with visible feedback, `/logs` offers two
+actions (`Up`/`Down` + `Enter`):
+
+- **Download cached logs** (default) requests all currently retrievable logs up to
+  a fixed cutoff: the end time is fixed when you choose the action and the read
+  covers everything cached before it, so logs arriving mid-download don't move the
+  goalposts.
+- **Tail new logs** captures only logs produced after you choose it. It never
+  fetches prior history: starting from selection time, it polls every two seconds
+  and writes new records until you stop it with `Enter`, `Esc`, `/back`,
+  navigating away, or quitting. Stopping flushes and closes the output, keeps
+  every record already written, and shows the file path and status.
+
+While capturing, the page shows the elapsed time, records and bytes written, the
+destination, and the last successful poll; the result shows the actual captured
+range, the record count, the path, and any coverage warning. If you leave the
+page before it finishes closing, its completion notice appears below the shell
+status without interrupting the next command.
+
+Log Cache is an in-memory cache shared with metrics: it can evict entries or
+receive late records while a download runs, so `/logs` never promises a snapshot,
+a fixed retention window, or all historical logs. Success means **Downloaded
+available cached logs**, and tail delivery is best-effort rather than
+exactly-once. The metadata shown before you choose (app, org, space, profile,
+advertised oldest/newest timestamps and span, and envelope count) is advisory and
+can change at any time: the count covers **logs + metrics**, not an exact log
+count or size, and older logs may already be gone. Unknown or failed metadata
+never disables either action, and a missing entry is unavailable metadata rather
+than proof that a read will be empty. If the advertised oldest timestamp advances
+during a download, the result warns of possible eviction gaps. If too many
+records have the same nanosecond to retrieve them in one read, capture stops
+and warns of possible truncation rather than skipping the timestamp.
+A Log Cache `404` can mean missing logs or insufficient authorization rather
+than empty history.
+cf-explorer uses only the Log Cache endpoint advertised by the configured Cloud
+Controller; if no valid endpoint is advertised, Log Cache is unavailable.
+Access reuses your UAA sign-in (app-scoped access is checked through Cloud
+Controller); `logs.admin` and `doppler.firehose` are admin-level scopes.
+
+Each capture writes sensitive UTF-8 NDJSON under `logs/apps/` in your profile
+directory:
+
+`logs/apps/<safe-app>-<guid>-<UTC yyyyMMddHHmmssSSS>-<cached|tail>.log`
+
+Each line is one JSON object per log envelope (`timestamp`, `source_id`,
+`instance_id`, `tags`, optional `deprecated_tags`, the log `type`, and the
+decoded UTF-8 `message`). Files are created exclusively via a `.part` file that
+is renamed to the final path on a successful download or a normal tail stop.
+If a capture that has written data is cancelled or fails, its partial file is
+never labeled complete. App logs use owner-only POSIX modes or a restricted
+Windows ACL. If private access cannot be verified, no log data is written.
+Zero records is reported as no data rather than as a successful empty export.
+When copy-to-clipboard is enabled, only the final absolute file path is copied.
+Clipboard failure or timeout never invalidates a successful capture. Log payloads
+don't appear in the TUI, status line, clipboard, file names, or normal
+diagnostics. The diagnostic log stays separate in `logs/cf-explorer.log`;
+explicitly enabling `--debug` can log raw HTTP responses, including sensitive
+log data, and displays the persistent warning banner.
+
 ## Configuration
 
 Every option can be passed as a flag or an environment variable.
@@ -181,7 +247,7 @@ Every option can be passed as a flag or an environment variable.
 | `--post-process` | | `SPRING_APPLICATION_JSON=JSON` | `KEY=PROCESSOR` to apply to a variable on export (repeatable) |
 | `--keystore-var` | `KEYSTORE_VAR` | `KEYSTORE` | Variable holding the base64-encoded JKS |
 | `--keystore-password-var` | `KEYSTORE_PASSWORD_VAR` | `KEYSTORE_PASSWORD` | Variable holding the base64-encoded keystore password |
-| `--[no-]copy-to-clipboard` | | `true` | Copy exported file paths to the clipboard |
+| `--[no-]copy-to-clipboard` | | `true` | Copy exported file paths to the clipboard (for `/logs`, only the final absolute path) |
 | `--[no-]debug` | `CF_DEBUG[_<ENV>]` | `false` | Log full HTTP requests, responses, and exception details to `logs/cf-explorer.log` (displays a warning banner in the UI because sensitive data may be logged) |
 
 ### Profiles
@@ -227,6 +293,7 @@ Everything cf-explorer writes lives under `~/.cf-explorer/`, or
 | `envs/` | Exported `<app>-<yyyyMMdd-HHmmss>.env` (Raw) and `<app>-<yyyyMMdd-HHmmss>-normalized.env` (Normalized) files |
 | `keystores/` | Exported `<app>-<yyyyMMdd-HHmmss>.jks` keystores and `<app>-<yyyyMMdd-HHmmss>.jks.password` sidecars |
 | `certs/` | Downloaded `<app>-<yyyyMMdd-HHmmss>-<basename>` CA truststore PEM bundles and optional converted `.jks` / `.jks.password` files |
+| `logs/apps/` | Captured `<safe-app>-<guid>-<UTC yyyyMMddHHmmssSSS>-<cached\|tail>.log` UTF-8 NDJSON app logs from `/logs` (sensitive; owner-only permissions where supported) |
 | `logs/cf-explorer.log` | Single-line session events, warnings, and failure stack traces (no secrets or HTTP bodies unless `--debug` is enabled) |
 
 ## Upgrading from the previous version

@@ -169,6 +169,7 @@ class CfExplorerTest {
         config.keystoresDir());
     assertEquals(home.resolve(".cf-explorer").resolve("prod").resolve("certs"), config.certsDir());
     assertEquals(home.resolve(".cf-explorer").resolve("prod").resolve("logs"), config.logsDir());
+    assertEquals(config.logsDir().resolve("apps"), config.appLogsDir());
     assertEquals(home.resolve(".cf-explorer").resolve("prod").resolve("logs")
         .resolve("cf-explorer.log"), config.logFile());
   }

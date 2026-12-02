@@ -88,6 +88,10 @@ public record ExplorerConfig(
     return logsDir().resolve("cf-explorer.log");
   }
 
+  public Path appLogsDir() {
+    return logsDir().resolve("apps");
+  }
+
   public static boolean isValidEnv(String env) {
     return env == null || env.matches("[a-zA-Z0-9_-]+");
   }

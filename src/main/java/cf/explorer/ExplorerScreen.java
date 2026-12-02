@@ -13,6 +13,8 @@ import cf.explorer.io.ClipboardSupport;
 import cf.explorer.keystore.KeystoreService;
 import cf.explorer.lifecycle.AppDeletionService;
 import cf.explorer.lifecycle.AppLifecycleService;
+import cf.explorer.logs.LogCache;
+import cf.explorer.logs.LogCaptureService;
 import cf.explorer.model.ShellState;
 import cf.explorer.truststore.AppSshClient;
 import cf.explorer.truststore.TruststoreService;
@@ -21,11 +23,14 @@ import cf.explorer.ui.ShellView;
 import dev.tamboui.toolkit.app.ToolkitApp;
 import dev.tamboui.toolkit.element.Element;
 import java.io.IOException;
+import java.time.Clock;
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.function.Consumer;
 
 /** Wires configuration, services, and commands into the TamboUI application. */
@@ -35,6 +40,11 @@ final class ExplorerScreen extends ToolkitApp {
   private final ExplorerConfig config;
   private final CachedCatalogService catalogService;
   private final ApplicationCatalogPage catalog = new ApplicationCatalogPage(MINIMUM_WAIT);
+  private final ScheduledThreadPoolExecutor logPolls = new ScheduledThreadPoolExecutor(1, task -> {
+    Thread thread = new Thread(task, "cf-log-polls");
+    thread.setDaemon(true);
+    return thread;
+  });
   private final ShellState state;
 
   ExplorerScreen(ExplorerConfig config) {
@@ -63,6 +73,9 @@ final class ExplorerScreen extends ToolkitApp {
         config.copyToClipboard(),
         clipboard);
     Executor worker = ForkJoinPool.commonPool();
+    logPolls.setRemoveOnCancelPolicy(true);
+    LogCaptureService logCaptureService = new LogCaptureService(config.appLogsDir(),
+        config.copyToClipboard(), clipboard, Clock.systemUTC(), worker, logPolls);
     Consumer<Runnable> dispatch = action -> runner().runOnRenderThread(action);
     this.state = new ShellState(
         catalog,
@@ -75,9 +88,11 @@ final class ExplorerScreen extends ToolkitApp {
             keystoreService,
             lifecycleService,
             envEditorService,
-            deletionService,
-            truststoreService,
-            config.env(),
+             deletionService,
+             truststoreService,
+             guid -> LogCache.forApp(client, guid),
+             logCaptureService,
+             config.env(),
             worker,
             dispatch),
         worker,
@@ -98,6 +113,16 @@ final class ExplorerScreen extends ToolkitApp {
   @Override
   protected Element render() {
     return ShellView.render(state, this::quit);
+  }
+
+  @Override
+  protected void onStop() {
+    state.requestQuit();
+    logPolls.shutdownNow();
+  }
+
+  List<String> quitNotices() {
+    return state.quitNotices();
   }
 
   private ApplicationCatalog loadInitialCatalog(CatalogProgress progress) {

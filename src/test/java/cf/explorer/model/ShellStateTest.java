@@ -13,6 +13,10 @@ import dev.tamboui.tui.event.KeyEvent;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Queue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
@@ -225,6 +229,38 @@ class ShellStateTest {
     assertSame(current, state.page());
     state.cancel();
     assertNull(state.page());
+  }
+
+  @Test
+  void leavingCancellableSetupInterruptsTheWorkerAndDoesNotDispatchAResult() throws Exception {
+    ExecutorService worker = Executors.newSingleThreadExecutor();
+    Queue<Runnable> render = new ArrayDeque<>();
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch interrupted = new CountDownLatch(1);
+    CountDownLatch unblock = new CountDownLatch(1);
+    ShellState state = new ShellState(ROOT, List.of(), worker, render::add);
+    try {
+      state.openAsyncPage("Read metadata", () -> {
+        started.countDown();
+        try {
+          unblock.await();
+        } catch (InterruptedException ex) {
+          interrupted.countDown();
+          Thread.currentThread().interrupt();
+        }
+        return () -> Toolkit.text("Stale");
+      }, true);
+      assertTrue(started.await(5, TimeUnit.SECONDS));
+      state.back();
+      assertSame(ROOT, state.activePage());
+      assertEquals("Cancelled: Read metadata.", state.status());
+      assertTrue(interrupted.await(5, TimeUnit.SECONDS));
+    } finally {
+      unblock.countDown();
+      worker.shutdownNow();
+      assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
+    }
+    assertTrue(render.isEmpty());
   }
 
   @Test

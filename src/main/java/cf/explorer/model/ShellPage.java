@@ -49,6 +49,9 @@ public interface ShellPage {
     return null;
   }
 
+  /** Notifies the page on the render thread when navigation or quit deactivates it. */
+  default void onLeave(ShellState state) {}
+
   /** Background work this page is running, such as a refresh, or {@code null}. */
   default Activity activity() {
     return null;
