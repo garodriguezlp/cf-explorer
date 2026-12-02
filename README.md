@@ -5,42 +5,60 @@ the selected one with a slash command or a `Ctrl` shortcut.
 
 ![cf-explorer catalog with command suggestions](docs/cf-explorer-catalog.png)
 
-## Run it
+## Quick start
 
-Distributed as a [JBang](https://www.jbang.dev/) script: nothing to build, and JBang fetches
-dependencies (and a JDK, if needed). Java 17+.
+### 1. Configure your foundation
+
+Set the minimum connection variables for your Cloud Foundry environment:
 
 ```bash
-# Linux / macOS, no install
+export CF_API_URL=https://api.sys.example.com
+export CF_UAA_URL=https://login.sys.example.com
+export CF_USERNAME=me@example.com
+export CF_PASSWORD='...'
+
+# Optional:
+export CF_WEB_URL=https://apps.sys.example.com   # Apps Manager URL (used by /open)
+export CF_SKIP_SSL_VALIDATION=true               # only for self-signed certificates
+```
+
+> On Windows PowerShell, use `$env:CF_API_URL = "https://..."` (or pass `--cf-api-url`,
+> `--uaa-url`, `--cf-username`, `--cf-password`, `--cf-web-url`, `--skip-ssl-validation` as flags).
+
+### 2. Run it
+
+Distributed as a [JBang](https://www.jbang.dev/) script — nothing to build, and JBang
+automatically fetches dependencies and Java 17+ if needed.
+
+```bash
+# Linux / macOS, zero install
 curl -Ls https://sh.jbang.dev | bash -s - run cf-explorer@garodriguezlp/cf-explorer
 
-# Windows PowerShell, no install
+# Windows PowerShell, zero install
 iex "& { $(iwr -useb https://ps.jbang.dev) } run cf-explorer@garodriguezlp/cf-explorer"
 
-# JBang installed
-jbang cf-explorer@garodriguezlp/cf-explorer --env prod
+# With JBang installed
+jbang cf-explorer@garodriguezlp/cf-explorer
 
-# As a command on your PATH (re-run with --force to update)
+# Install as a command on your PATH (re-run with --force to update)
 jbang app install cf-explorer@garodriguezlp/cf-explorer
-cf-explorer --env prod
+cf-explorer
 
-# From a clone (jbang.cmd on Windows)
+# From a local clone (jbang.cmd on Windows)
 ./jbang cf-explorer
 ```
 
-> The first remote run asks whether to trust the source; trust `https://github.com/garodriguezlp/`.
+> On first remote run JBang asks whether to trust the source; trust `https://github.com/garodriguezlp/`.
 
-### No foundation? Use the mock
+### No foundation? Try the built-in mock
 
-A WireMock server simulates UAA, the CF v3 API, and CF SSH (4 orgs, 7 spaces, 16 apps).
-The defaults already point at it.
+Zero configuration needed — built-in defaults (`http://localhost:9090`, `admin` / `admin`,
+SSH on `2222`) already point at the bundled simulator (4 orgs, 7 spaces, 16 apps):
 
 ```bash
 jbang mock-server@garodriguezlp/cf-explorer     # terminal 1  (or ./jbang mock-server)
 jbang cf-explorer@garodriguezlp/cf-explorer     # terminal 2  (or ./jbang cf-explorer)
 ```
-
-Mock: `http://localhost:9090`, login `admin` / `admin`, SSH on port `2222`.
 
 ## Features
 
@@ -64,29 +82,37 @@ Type to filter, `/` for commands, `Tab` to complete, `Esc` to go back, `Ctrl+C` 
 ![Keystore inspection page](docs/cf-explorer-keystore.png)
 
 Every wait shows feedback, and `Esc` cancels it. Late results are discarded.
-Commands that apply to the selected app are listed in the command view; the rest is
-best discovered by running it, or in the code.
 
-## Configuration
+## Configuration reference
 
-**Zero config works against the mock.** For a real foundation, set the URLs and credentials.
+You can pass options as flags, environment variables, or save defaults in
+`~/.cf-explorer.properties` (using option names without leading dashes, e.g.
+`cf-api-url=https://api.sys.example.com`).
 
 | Option | Env var | Default |
 |---|---|---|
-| `--env` | | *(none)* profile name `[A-Za-z0-9_-]+` |
-| `--cf-api-url` | `CF_API_URL[_<ENV>]` | `http://localhost:9090` |
-| `--uaa-url` | `CF_UAA_URL[_<ENV>]` | `http://localhost:9090` |
-| `--cf-web-url` | `CF_WEB_URL[_<ENV>]` | `http://localhost:9090` |
-| `--cf-username` | `CF_USERNAME[_<ENV>]` | `admin` |
-| `--cf-password` | `CF_PASSWORD[_<ENV>]` | `admin` |
-| `--[no-]skip-ssl-validation` | `CF_SKIP_SSL_VALIDATION[_<ENV>]` | `false` (TLS verified) |
-| `--[no-]debug` | `CF_DEBUG[_<ENV>]` | `false` |
+| `--cf-api-url` | `CF_API_URL` | `http://localhost:9090` |
+| `--uaa-url` | `CF_UAA_URL` | `http://localhost:9090` |
+| `--cf-username` | `CF_USERNAME` | `admin` |
+| `--cf-password` | `CF_PASSWORD` | `admin` |
+| `--cf-web-url` | `CF_WEB_URL` | `http://localhost:9090` |
+| `--[no-]skip-ssl-validation` | `CF_SKIP_SSL_VALIDATION` | `false` (TLS verified) |
+| `--[no-]debug` | `CF_DEBUG` | `false` |
 | `--[no-]copy-to-clipboard` | | `true` |
 | `--fresh` | | `false` (use the local cache for instant startup) |
 | `--exclude-key` | | `TRUSTSTORE` (repeatable, left out of `.env` exports) |
 | `--post-process` | | `SPRING_APPLICATION_JSON=JSON` (repeatable `KEY=PROCESSOR`) |
 | `--keystore-var` | `KEYSTORE_VAR` | `KEYSTORE` |
 | `--keystore-password-var` | `KEYSTORE_PASSWORD_VAR` | `KEYSTORE_PASSWORD` |
+| `--env` | | *(none)* optional profile name `[A-Za-z0-9_-]+` |
+
+### Multiple foundations (optional profiles)
+
+If you work with more than one foundation, pass `--env <name>` (for example, `--env prod`)
+to read `<VAR>_<ENV>` variables (`CF_API_URL_PROD`, `CF_UAA_URL_PROD`, `CF_WEB_URL_PROD`,
+`CF_USERNAME_PROD`, `CF_PASSWORD_PROD`, `CF_SKIP_SSL_VALIDATION_PROD`, `CF_DEBUG_PROD`)
+first and isolate local files under `~/.cf-explorer/<env>/`. Precedence: CLI flag →
+`CF_*_<ENV>` → `~/.cf-explorer.properties` → `CF_*` → default.
 
 ### Safe by default
 
@@ -97,37 +123,9 @@ best discovered by running it, or in the code.
   (`rw-------` on POSIX); `/logs` output is owner-only.
 - **Nothing is destructive without confirmation** (start, stop, restart, restage, delete, `/apply`).
 
-### Profiles
-
-Use `--env prod` to target several foundations. Each option resolves, first match wins:
-
-1. Command-line flag
-2. `CF_*_PROD` (system property, then env var)
-3. `~/.cf-explorer.properties`
-4. `CF_*` (system property, then env var)
-5. Built-in default
-
-```bash
-export CF_API_URL_PROD=https://api.sys.prod.example.com
-export CF_UAA_URL_PROD=https://login.sys.prod.example.com
-export CF_WEB_URL_PROD=https://apps.sys.prod.example.com
-export CF_USERNAME_PROD=me@example.com
-export CF_PASSWORD_PROD='...'
-cf-explorer --env prod
-```
-
-Or persist defaults in `~/.cf-explorer.properties` (option names without dashes;
-override the path with `-Dpicocli.defaults.cf-explorer.path=...`):
-
-```properties
-cf-api-url=https://api.sys.example.com
-uaa-url=https://login.sys.example.com
-cf-web-url=https://apps.sys.example.com
-```
-
 ### Where files go
 
-Under `~/.cf-explorer/`, or `~/.cf-explorer/<env>/` with `--env`:
+Under `~/.cf-explorer/` (or `~/.cf-explorer/<env>/` when `--env` is used):
 
 | Path | Contents |
 |---|---|
@@ -137,13 +135,6 @@ Under `~/.cf-explorer/`, or `~/.cf-explorer/<env>/` with `--env`:
 | `certs/` | Downloaded truststore PEMs, optional converted JKS |
 | `logs/apps/` | `/logs` captures (sensitive) |
 | `logs/cf-explorer.log` | Diagnostic log |
-
-## Upgrading
-
-- Slash commands replace the old key bindings; `/export-env` is now `/export`.
-- TLS is verified by default; use `--skip-ssl-validation` for self-signed foundations.
-- Keystore file names no longer contain the password (see the `.password` sidecar).
-- `jks/` split into `keystores/` and `certs/`; `cf-explorer.log` moved to `logs/`. Old files are left untouched.
 
 ## Development
 
