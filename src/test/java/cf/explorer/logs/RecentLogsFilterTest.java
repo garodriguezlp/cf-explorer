@@ -152,8 +152,6 @@ class RecentLogsFilterTest {
 
   @Test
   void appliesSafetyCapKeepingMostRecentLinesAndReportingOmittedCount() throws Exception {
-    assertEquals(2_000, RecentLogsFilter.DEFAULT_MAX_LINES);
-
     String fixture = readFixture("recent-mixed-stacktrace.log");
     FilteredLogs cappedAtFive = RecentLogsFilter.filterText(
         fixture, LogWindow.LAST_5_MINUTES, NOW_UTC, NEW_YORK, 5);
@@ -170,9 +168,8 @@ class RecentLogsFilterTest {
     assertTrue(cappedAtFive.lineCapNotice().contains("last 5 of 8 matching lines"),
         cappedAtFive.lineCapNotice());
 
-    // Default 2,000-line cap against 2,250 matching lines
-    List<String> bulk = new ArrayList<>(2_250);
-    for (int i = 0; i < 2_250; i++) {
+    List<String> bulk = new ArrayList<>(4_250);
+    for (int i = 0; i < 4_250; i++) {
       bulk.add("2026-12-02T20:29:00Z [APP/PROC/WEB/0] OUT line-" + i);
     }
     FilteredLogs defaultCapped = RecentLogsFilter.filter(
@@ -182,11 +179,11 @@ class RecentLogsFilterTest {
         NEW_YORK,
         RecentLogsFilter.DEFAULT_MAX_LINES);
     assertTrue(defaultCapped.lineCapTruncated());
-    assertEquals(2_000, defaultCapped.lines().size());
+    assertEquals(4_000, defaultCapped.lines().size());
     assertEquals(250, defaultCapped.omittedLineCount());
     assertTrue(defaultCapped.lines().get(0).endsWith("line-250"));
-    assertTrue(defaultCapped.lines().get(1_999).endsWith("line-2249"));
-    assertTrue(defaultCapped.lineCapNotice().contains("2,000 of 2,250"),
+    assertTrue(defaultCapped.lines().get(3_999).endsWith("line-4249"));
+    assertTrue(defaultCapped.lineCapNotice().contains("4,000 of 4,250"),
         defaultCapped.lineCapNotice());
   }
 

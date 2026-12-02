@@ -73,6 +73,12 @@ public final class LogCaptureService {
         DEFAULT_CLIPBOARD_TIMEOUT, RecentLogsFilter.DEFAULT_MAX_LINES);
   }
 
+  public LogCaptureService(Path appsDir, boolean copyToClipboard, ClipboardSupport clipboard,
+      Clock clock, Executor worker, ScheduledExecutorService scheduler, int maxCachedLines) {
+    this(appsDir, copyToClipboard, clipboard, clock, worker, scheduler,
+        DEFAULT_CLIPBOARD_TIMEOUT, maxCachedLines);
+  }
+
   LogCaptureService(Path appsDir, boolean copyToClipboard, ClipboardSupport clipboard,
       Clock clock, Executor worker, ScheduledExecutorService scheduler,
       Duration clipboardTimeout) {
@@ -173,7 +179,7 @@ public final class LogCaptureService {
 
   public record Result(Outcome outcome, Path path, long records, long bytes,
       Long oldestTimestamp, Long newestTimestamp, String coverageWarning, Throwable error,
-      boolean clipboardFailed) {
+      boolean clipboardCopied, boolean clipboardFailed) {
     public Result {
       Objects.requireNonNull(outcome, "outcome");
     }
@@ -832,6 +838,7 @@ public final class LogCaptureService {
       Outcome outcome = requestedOutcome;
       Throwable error = requestedError;
       Path resultPath = writer == null ? null : writer.partPath();
+      boolean clipboardCopied = false;
       boolean clipboardFailed = false;
 
       markWriting();
@@ -868,7 +875,8 @@ public final class LogCaptureService {
       }
 
       if (outcome == Outcome.COMPLETE && resultPath != null && copyToClipboard) {
-        clipboardFailed = !copyPathToClipboard(resultPath);
+        clipboardCopied = copyPathToClipboard(resultPath);
+        clipboardFailed = !clipboardCopied;
       }
 
       long finalRecords = writer == null ? 0 : writer.records();
@@ -876,7 +884,7 @@ public final class LogCaptureService {
       Long finalOldest = finalRecords > 0 ? oldestTimestamp : null;
       Long finalNewest = finalRecords > 0 ? newestTimestamp : null;
       Result result = new Result(outcome, resultPath, finalRecords, finalBytes, finalOldest,
-          finalNewest, warning(), error, clipboardFailed);
+          finalNewest, warning(), error, clipboardCopied, clipboardFailed);
 
       synchronized (lock) {
         terminal = true;

@@ -1,5 +1,6 @@
 package cf.explorer.logs;
 
+import cf.explorer.config.ExplorerConfig;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
@@ -22,7 +23,7 @@ import java.util.regex.Pattern;
  */
 public final class RecentLogsFilter {
   /** Configurable safety cap on lines written for a recent-log download after window filtering. */
-  public static final int DEFAULT_MAX_LINES = 2_000;
+  public static final int DEFAULT_MAX_LINES = ExplorerConfig.DEFAULT_LOG_MAX_LINES;
 
   private static final long NANOS_PER_SECOND = 1_000_000_000L;
   private static final Pattern ANSI_CSI = Pattern.compile("\u001B\\[[0-9;?]*[ -/]*[@-~]");

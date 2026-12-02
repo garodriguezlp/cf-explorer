@@ -186,7 +186,7 @@ public final class AppLogsPage implements ShellPage {
           progress -> dispatch.accept(() -> update(next, progress)),
           completed -> dispatch.accept(() -> finish(next, completed)));
     } catch (RuntimeException ex) {
-      finish(next, new Result(Outcome.FAILED, null, 0, 0, null, null, null, ex, false));
+      finish(next, new Result(Outcome.FAILED, null, 0, 0, null, null, null, ex, false, false));
     }
   }
 
@@ -287,11 +287,9 @@ public final class AppLogsPage implements ShellPage {
     if (current.isFullBuffer()) {
       lines.add(line("Warning: Full buffer fetches the entire Log Cache buffer, which may be "
           + "large and slow on busy apps.").fg(Color.LIGHT_YELLOW).bold());
-    } else {
-      lines.add(line(String.format(Locale.ROOT,
-          "Quick-reference download (capped at the last %,d lines).",
-          service.maxCachedLines())).dim());
     }
+    lines.add(line(String.format(Locale.ROOT,
+        "Download capped at the last %,d lines.", service.maxCachedLines())).dim());
     lines.add(footerHint());
     lines.add(line("Up/Down + Enter to download   |   Esc back").dim());
   }
@@ -343,6 +341,8 @@ public final class AppLogsPage implements ShellPage {
     if (completed.clipboardFailed()) {
       lines.add(line("Saved the file, but copying its path to the clipboard failed.")
           .fg(Color.LIGHT_YELLOW));
+    } else if (completed.clipboardCopied()) {
+      lines.add(line("File path copied to clipboard.").fg(Color.LIGHT_GREEN));
     }
     lines.add(footerHint());
     lines.add(line("Esc or /back to return").dim());

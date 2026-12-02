@@ -76,7 +76,7 @@ final class ExplorerScreen extends ToolkitApp {
     logPolls.setRemoveOnCancelPolicy(true);
     Clock logsClock = Clock.systemDefaultZone();
     LogCaptureService logCaptureService = new LogCaptureService(config.appLogsDir(),
-        config.copyToClipboard(), clipboard, logsClock, worker, logPolls);
+        config.copyToClipboard(), clipboard, logsClock, worker, logPolls, config.logMaxLines());
     Consumer<Runnable> dispatch = action -> runner().runOnRenderThread(action);
     this.state = new ShellState(
         catalog,

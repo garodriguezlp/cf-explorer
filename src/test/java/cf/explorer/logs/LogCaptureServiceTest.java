@@ -122,10 +122,35 @@ class LogCaptureServiceTest {
     assertEquals(6, cache.reads().size());
     assertEquals(0, cache.reads().get(0)[0]);
     assertEquals(first + 999, cache.reads().get(1)[0]);
-    assertEquals(2000, result.records());
+    assertEquals(4000, result.records());
     List<String> messages = readMessages(result.path());
-    assertEquals("msg-3001", messages.get(0));
+    assertEquals("msg-1001", messages.get(0));
     assertEquals("msg-5000", messages.get(messages.size() - 1));
+  }
+
+  @Test
+  void configuredLimitKeepsNewestCachedLinesAndCopiesPath() throws Exception {
+    LogCaptureTestSupport.RangeCache cache = new LogCaptureTestSupport.RangeCache()
+        .add(LogCaptureTestSupport.envelope(1, "one"),
+            LogCaptureTestSupport.envelope(2, "two"),
+            LogCaptureTestSupport.envelope(3, "three"));
+    AtomicReference<String> copiedPath = new AtomicReference<>();
+    LogCaptureService service = new LogCaptureService(temp.resolve("configured"), true,
+        text -> {
+          copiedPath.set(text);
+          return true;
+        }, new LogCaptureTestSupport.MutableClock(CUTOFF), worker, scheduler, 2);
+    Capture capture = new Capture();
+    capture.handle = service.start(cache, "app", "guid", LogCaptureService.Mode.CACHED, CUTOFF,
+        Optional.empty(), capture.progress::add, capture.results::add);
+    LogCaptureService.Result result = capture.awaitResult();
+
+    assertEquals(LogCaptureService.Outcome.COMPLETE, result.outcome());
+    assertEquals(List.of("two", "three"), readMessages(result.path()));
+    assertTrue(result.coverageWarning().contains("last 2 of 3"));
+    assertEquals(result.path().toAbsolutePath().toString(), copiedPath.get());
+    assertTrue(result.clipboardCopied());
+    assertFalse(result.clipboardFailed());
   }
 
   @Test

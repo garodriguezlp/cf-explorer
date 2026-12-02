@@ -175,6 +175,11 @@ public class CfExplorer implements Callable<Integer> {
       fallbackValue = "true")
   boolean copyToClipboard;
 
+  @Option(names = "--log-max-lines", defaultValue = "${CF_LOG_MAX_LINES:-4000}",
+      description = "Maximum lines retained in a cached log download (positive integer). "
+          + "Env: CF_LOG_MAX_LINES[_<ENV>]. Default: 4000.")
+  String logMaxLines;
+
   @Option(names = "--debug", negatable = true,
       defaultValue = "${CF_DEBUG:-false}", fallbackValue = "true",
       description = "Enable debug logging including full HTTP requests, responses, and exception "
@@ -198,7 +203,17 @@ public class CfExplorer implements Callable<Integer> {
       }
       return 1;
     }
-    ExplorerConfig config = buildConfig();
+    ExplorerConfig config;
+    try {
+      config = buildConfig();
+    } catch (InvalidLogLimitException ex) {
+      if (spec != null && spec.commandLine() != null) {
+        spec.commandLine().getErr().println(ex.getMessage());
+      } else {
+        System.err.println(ex.getMessage());
+      }
+      return 1;
+    }
     LogSetup.toFile(config.logsDir(), config.debug());
     LOG.info(
         "Session started: version={} java={} os={} env={} api={} uaa={} web={} skipSsl={} fresh={} debug={}",
@@ -258,7 +273,28 @@ public class CfExplorer implements Callable<Integer> {
         copyToClipboard,
         resolveFlag(parseResult, "--debug", debug,
             "CF_DEBUG", suffix, systemProperties, environment),
+        resolveLogLimit(resolveOption(parseResult, "--log-max-lines", logMaxLines,
+            "CF_LOG_MAX_LINES", suffix, String.valueOf(ExplorerConfig.DEFAULT_LOG_MAX_LINES),
+            systemProperties, environment)),
         ExplorerConfig.profileDir(systemProperties.apply("user.home"), env));
+  }
+
+  private static int resolveLogLimit(String value) {
+    try {
+      int limit = Integer.parseInt(value.trim());
+      if (limit > 0) {
+        return limit;
+      }
+    } catch (NumberFormatException ignored) {
+      // Report a safe configuration error without exposing environment values.
+    }
+    throw new InvalidLogLimitException();
+  }
+
+  private static final class InvalidLogLimitException extends IllegalArgumentException {
+    private InvalidLogLimitException() {
+      super("Error: --log-max-lines / CF_LOG_MAX_LINES must be a positive integer.");
+    }
   }
 
   private static String resolveOption(ParseResult parseResult, String optionName,
