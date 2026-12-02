@@ -16,6 +16,7 @@ import cf.explorer.lifecycle.AppLifecycleService;
 import cf.explorer.lifecycle.AppLifecycleService.Operation;
 import cf.explorer.logs.LogCache;
 import cf.explorer.logs.LogCaptureService;
+import cf.explorer.logs.RecentLogsService;
 import cf.explorer.model.Activity;
 import cf.explorer.model.ShellCommand;
 import cf.explorer.model.ShellCommands;
@@ -195,6 +196,31 @@ public final class ExplorerCommands {
       String envProfile,
       Executor worker,
       Consumer<Runnable> dispatch) {
+    return create(catalogPage, refreshLoader, envExportService, cfWebUrl, browserLauncher,
+        keystoreService, lifecycleService, envEditorService, deletionService, truststoreService,
+        appLogs, logCaptureService,
+        appLogs != null && logCaptureService != null
+            ? new RecentLogsService(Clock.systemDefaultZone()) : null,
+        envProfile, worker, dispatch);
+  }
+
+  static List<ShellCommand> create(
+      ApplicationCatalogPage catalogPage,
+      ApplicationCatalogPage.ProgressLoader refreshLoader,
+      EnvExportService envExportService,
+      String cfWebUrl,
+      BrowserLauncher browserLauncher,
+      KeystoreService keystoreService,
+      AppLifecycleService lifecycleService,
+      EnvEditorService envEditorService,
+      AppDeletionService deletionService,
+      TruststoreService truststoreService,
+      Function<String, LogCache> appLogs,
+      LogCaptureService logCaptureService,
+      RecentLogsService recentLogsService,
+      String envProfile,
+      Executor worker,
+      Consumer<Runnable> dispatch) {
     Objects.requireNonNull(catalogPage);
     Objects.requireNonNull(refreshLoader);
     Objects.requireNonNull(envExportService);
@@ -331,9 +357,11 @@ public final class ExplorerCommands {
     }
 
     if (appLogs != null && logCaptureService != null) {
+      RecentLogsService resolvedRecentLogs = recentLogsService != null
+          ? recentLogsService : new RecentLogsService(Clock.systemDefaultZone());
       commands.add(new ShellCommand(
           "logs",
-          "Capture selected app logs from Log Cache",
+          "View recent logs or capture app logs from Log Cache",
           state -> state.selected(ApplicationCatalog.App.class) != null,
           state -> {
             ApplicationCatalog.App app = state.selected(ApplicationCatalog.App.class);
@@ -343,7 +371,7 @@ public final class ExplorerCommands {
             state.openAsyncPage("Loading Log Cache metadata for " + app.name(), () -> {
               try {
                 return AppLogsPage.load(app, envProfile, appLogs.apply(app.guid()),
-                    logCaptureService, state, dispatch);
+                    logCaptureService, resolvedRecentLogs, state, dispatch);
               } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
                 throw new CompletionException(ex);

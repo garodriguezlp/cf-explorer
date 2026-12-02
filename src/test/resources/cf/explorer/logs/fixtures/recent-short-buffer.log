@@ -1,0 +1,6 @@
+Retrieving logs for app noisy-worker in org finance / space production as admin...
+
+   2026-12-02T20:27:45.900000000Z [APP/PROC/WEB/0] OUT Worker batch 801 completed (oldest still in buffer)
+   2026-12-02T20:28:30.000000000Z [APP/PROC/WEB/1] OUT Worker batch 802 completed
+   2026-12-02T20:29:55.250000000Z [APP/PROC/WEB/0] ERR Retrying transient queue publish
+	at com.example.worker.QueuePublisher.publish(QueuePublisher.java:53)

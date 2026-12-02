@@ -23,6 +23,7 @@ import cf.explorer.export.EnvExportService;
 import cf.explorer.keystore.KeystoreService;
 import cf.explorer.logs.LogCache;
 import cf.explorer.logs.LogCaptureService;
+import cf.explorer.logs.RecentLogsService;
 import cf.explorer.model.ShellPage;
 import cf.explorer.model.ShellState;
 import cf.explorer.ui.ApplicationCatalogPage;
@@ -104,9 +105,12 @@ class AppLogsCommandTest {
     assertTrue(chooser.contains("Profile: example"), chooser);
     assertTrue(chooser.contains("Cache metadata unavailable"), chooser);
     assertFalse(chooser.contains(UNSAFE_ERROR), chooser);
-    assertTrue(chooser.contains("> Download cached logs"), chooser);
+    assertTrue(chooser.contains("> View recent logs"), chooser);
+    assertTrue(chooser.contains("Download cached logs"), chooser);
     assertTrue(chooser.contains("Tail new logs"), chooser);
 
+    press(KeyCode.DOWN);
+    assertTrue(screen().contains("> Download cached logs"));
     press(KeyCode.ENTER);
     assertTrue(cache.starts.isEmpty(), "no log reads on the render thread");
     assertFalse(Files.exists(appLogs), "no file creation on the render thread");
@@ -214,6 +218,7 @@ class AppLogsCommandTest {
       command("/logs");
       drain();
       press(KeyCode.DOWN);
+      press(KeyCode.DOWN);
       press(KeyCode.ENTER);
       drain();
       timers.fire();
@@ -257,6 +262,7 @@ class AppLogsCommandTest {
       catalog.loaded(new ApplicationCatalog(1, 1, List.of(APP)));
       command("/logs");
       drain();
+      press(KeyCode.DOWN);
       press(KeyCode.DOWN);
       press(KeyCode.ENTER);
       drain();
@@ -322,16 +328,146 @@ class AppLogsCommandTest {
     assertTrue(onlyOutput().getFileName().toString().endsWith("-tail.log"));
   }
 
+  @Test
+  void viewRecentLogsShowsPresetsWarningTruncationNoticeAndScrollableViewport() {
+    java.time.Instant fixedNow = java.time.Instant.parse("2026-12-02T20:30:00Z");
+    java.time.ZoneId newYork = java.time.ZoneId.of("America/New_York");
+    List<LogCache.Envelope> sample = new ArrayList<>();
+    // Oldest buffered line is 20:28:15Z (15:28:15 in New York), newer than 5m cutoff (20:25:00Z)
+    long baseNanos = java.time.Instant.parse("2026-12-02T20:28:15Z").getEpochSecond()
+        * 1_000_000_000L;
+    for (int i = 0; i < 30; i++) {
+      String msg = i == 29
+          ? "Final failure entry\n\tat com.example.Service.handle(Service.java:77)"
+          : "Log entry number " + i;
+      sample.add(new LogCache.Envelope(
+          baseNanos + i * 1_000_000_000L, APP.guid(), "0",
+          Map.of("source_type", "APP/PROC/WEB"), null, i == 29 ? "ERR" : "OUT", msg));
+    }
+
+    setupWithClock(guid -> new StaticCache(sample), Clock.fixed(fixedNow, newYork));
+    catalog.loaded(new ApplicationCatalog(1, 1, List.of(APP)));
+    command("/logs");
+    drain();
+
+    // Default option on /logs is View recent logs
+    assertTrue(screen().contains("> View recent logs"));
+    press(KeyCode.ENTER);
+
+    String presets = screen();
+    assertTrue(presets.contains("> Last 5 minutes (default)"), presets);
+    assertTrue(presets.contains("  Last 15 minutes"), presets);
+    assertTrue(presets.contains("  Last 30 minutes"), presets);
+    assertTrue(presets.contains("  Full buffer (warning: may be large)"), presets);
+    assertTrue(presets.contains("Splunk or the CF web app"), presets);
+
+    // Selecting Full buffer displays the explicit large-buffer warning
+    press(KeyCode.DOWN);
+    press(KeyCode.DOWN);
+    press(KeyCode.DOWN);
+    String fullSelected = screen();
+    assertTrue(fullSelected.contains("> Full buffer (warning: may be large)"), fullSelected);
+    assertTrue(fullSelected.contains("Warning: Full buffer fetches the entire recent log buffer"),
+        fullSelected);
+
+    // Return to Last 5 minutes and open the viewport
+    press(KeyCode.UP);
+    press(KeyCode.UP);
+    press(KeyCode.UP);
+    assertTrue(screen().contains("> Last 5 minutes (default)"));
+    press(KeyCode.ENTER);
+    drain();
+
+    assertFalse(Files.exists(appLogs), "viewing recent logs must not create export files");
+    String view = screen();
+    assertTrue(view.contains("Buffer starts at 15:28:15, which is later than the requested window."
+        + " For older logs use Splunk or the CF web app."), view);
+    assertTrue(view.contains("Final failure entry"), view);
+    assertTrue(view.contains("at com.example.Service.handle(Service.java:77)"), view);
+    assertTrue(view.contains("For logs beyond the buffer, use Splunk or the CF web app"), view);
+
+    // Scroll to the top of the 31-line viewport with Home, then back down with End
+    press(KeyCode.HOME);
+    String topView = screen();
+    assertTrue(topView.contains("2026-12-02T15:28:15.000-05:00 [APP/PROC/WEB/0] OUT Log entry number 0"),
+        topView);
+    assertTrue(topView.contains("(lines 1-"), topView);
+
+    press(KeyCode.END);
+    assertTrue(screen().contains("of 31)"));
+  }
+
+  @Test
+  void viewRecentLogsHandlesEmptyWindowAndSafeErrorsAndAllowsSwitchingPresets() {
+    java.time.Instant fixedNow = java.time.Instant.parse("2026-12-02T20:30:00Z");
+    java.time.ZoneId newYork = java.time.ZoneId.of("America/New_York");
+    long twentyMinsAgoNanos = java.time.Instant.parse("2026-12-02T20:10:00Z").getEpochSecond()
+        * 1_000_000_000L;
+    List<LogCache.Envelope> olderOnly = List.of(
+        new LogCache.Envelope(twentyMinsAgoNanos, APP.guid(), "0",
+            Map.of("source_type", "APP/PROC/WEB"), null, "OUT", "Twenty minutes ago event"));
+
+    setupWithClock(guid -> new StaticCache(olderOnly), Clock.fixed(fixedNow, newYork));
+    catalog.loaded(new ApplicationCatalog(1, 1, List.of(APP)));
+    command("/logs");
+    drain();
+    press(KeyCode.ENTER); // View recent logs -> preset selector
+    press(KeyCode.ENTER); // Last 5 minutes
+    drain();
+
+    String emptyFive = screen();
+    assertTrue(emptyFive.contains("No log entries in the last 5 minutes."), emptyFive);
+    assertFalse(emptyFive.contains("Buffer starts at"), emptyFive);
+
+    // Esc returns to preset selector so user can choose Last 30 minutes
+    press(KeyCode.ESCAPE);
+    assertTrue(screen().contains("> Last 5 minutes (default)"));
+    press(KeyCode.DOWN);
+    press(KeyCode.DOWN);
+    assertTrue(screen().contains("> Last 30 minutes"));
+    press(KeyCode.ENTER);
+    drain();
+    assertTrue(screen().contains("Twenty minutes ago event"), screen());
+
+    // Error path never leaks raw exception text
+    setupWithClock(guid -> new LogCache() {
+      @Override
+      public Optional<Metadata> metadata() {
+        return Optional.empty();
+      }
+
+      @Override
+      public List<Envelope> read(long start, long end) throws IOException {
+        throw new IOException(UNSAFE_ERROR);
+      }
+    }, Clock.fixed(fixedNow, newYork));
+    catalog.loaded(new ApplicationCatalog(1, 1, List.of(APP)));
+    command("/logs");
+    drain();
+    press(KeyCode.ENTER);
+    press(KeyCode.ENTER);
+    drain();
+
+    String errScreen = screen();
+    assertTrue(errScreen.contains("Failed to load recent logs:"), errScreen);
+    assertFalse(errScreen.contains(UNSAFE_ERROR), errScreen);
+  }
+
   private void setup(Optional<LogCache.Metadata> metadata, boolean failMeta) {
     cache = new FakeCache(metadata, failMeta);
     setup(guid -> cache);
   }
 
   private void setup(Function<String, LogCache> cacheForApp) {
+    setupWithClock(cacheForApp, Clock.systemDefaultZone());
+  }
+
+  private void setupWithClock(Function<String, LogCache> cacheForApp, Clock recentClock) {
     appLogs = temp.resolve("example/logs/apps");
     Clock pollClock = Clock.offset(Clock.systemUTC(), Duration.ofSeconds(10));
     LogCaptureService capture = new LogCaptureService(appLogs, true,
         clipboard::add, pollClock, worker::add, timers);
+    RecentLogsService recent = new RecentLogsService(recentClock);
     state = new ShellState(catalog, ExplorerCommands.create(
         catalog, progress -> new ApplicationCatalog(0, 0, List.of()),
         new EnvExportService(guid -> Map.of(), temp, List.of(), Map.of(), false, t -> false),
@@ -340,7 +476,7 @@ class AppLogsCommandTest {
         null, null, null, null, guid -> {
           targets.add(guid);
           return cacheForApp.apply(guid);
-        }, capture, "example", worker::add, render::add), worker::add, render::add);
+        }, capture, recent, "example", worker::add, render::add), worker::add, render::add);
   }
 
   private void tailOnePoll() {
@@ -348,6 +484,7 @@ class AppLogsCommandTest {
     command("/logs");
     drain();
     assertTrue(screen().contains("Cache metadata unavailable"));
+    press(KeyCode.DOWN);
     press(KeyCode.DOWN);
     assertTrue(screen().contains("> Tail new logs"));
     press(KeyCode.ENTER);
@@ -435,6 +572,27 @@ class AppLogsCommandTest {
     public List<Envelope> read(long start, long end) {
       starts.add(start);
       return List.of(new Envelope(end - 1, APP.guid(), "0", Map.of(), null, "OUT", PAYLOAD));
+    }
+  }
+
+  private static final class StaticCache implements LogCache {
+    private final List<Envelope> envelopes;
+
+    private StaticCache(List<Envelope> envelopes) {
+      this.envelopes = List.copyOf(envelopes);
+    }
+
+    @Override
+    public Optional<Metadata> metadata() {
+      return Optional.empty();
+    }
+
+    @Override
+    public List<Envelope> read(long start, long end) {
+      return envelopes.stream()
+          .filter(e -> e.timestamp() >= start && e.timestamp() < end)
+          .limit(LIMIT)
+          .toList();
     }
   }
 
