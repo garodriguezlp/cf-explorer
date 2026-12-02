@@ -7,9 +7,20 @@ the selected one with a slash command or a `Ctrl` shortcut.
 
 ## Quick start
 
-### 1. Configure your foundation
+### 1. Check Java (JDK 17+)
 
-Set the minimum connection variables for your Cloud Foundry environment:
+Verify a **JDK 17+** (`javac`, not just a JRE) is in `JAVA_HOME` or on your `PATH` so JBang
+reuses your existing installation instead of downloading another JDK:
+
+```bash
+javac -version    # should report javac 17 or newer
+```
+
+### 2. Set your Cloud Foundry variables
+
+Set the minimum connection variables once in your terminal — no CLI flags needed when running:
+
+**Bash (Linux / macOS / Git Bash):**
 
 ```bash
 export CF_API_URL=https://api.sys.example.com
@@ -18,46 +29,73 @@ export CF_USERNAME=me@example.com
 export CF_PASSWORD='...'
 
 # Optional:
-export CF_WEB_URL=https://apps.sys.example.com   # Apps Manager URL (used by /open)
+export CF_WEB_URL=https://apps.sys.example.com   # Apps Manager URL (for /open)
 export CF_SKIP_SSL_VALIDATION=true               # only for self-signed certificates
 ```
 
-> On Windows PowerShell, use `$env:CF_API_URL = "https://..."` (or pass `--cf-api-url`,
-> `--uaa-url`, `--cf-username`, `--cf-password`, `--cf-web-url`, `--skip-ssl-validation` as flags).
+**PowerShell (Windows):**
 
-### 2. Run it
+```powershell
+$env:CF_API_URL  = "https://api.sys.example.com"
+$env:CF_UAA_URL  = "https://login.sys.example.com"
+$env:CF_USERNAME = "me@example.com"
+$env:CF_PASSWORD = "..."
 
-Distributed as a [JBang](https://www.jbang.dev/) script — nothing to build, and JBang
-automatically fetches dependencies and Java 17+ if needed.
+# Optional:
+$env:CF_WEB_URL             = "https://apps.sys.example.com"
+$env:CF_SKIP_SSL_VALIDATION = "true"
+```
+
+### 3. Run it
+
+From a clone of this repo, run the bundled [JBang](https://www.jbang.dev/) wrapper with no
+extra parameters:
+
+**Bash:**
 
 ```bash
-# Linux / macOS, zero install
-curl -Ls https://sh.jbang.dev | bash -s - run cf-explorer@garodriguezlp/cf-explorer
-
-# Windows PowerShell, zero install
-iex "& { $(iwr -useb https://ps.jbang.dev) } run cf-explorer@garodriguezlp/cf-explorer"
-
-# With JBang installed
-jbang cf-explorer@garodriguezlp/cf-explorer
-
-# Install as a command on your PATH (re-run with --force to update)
-jbang app install cf-explorer@garodriguezlp/cf-explorer
-cf-explorer
-
-# From a local clone (jbang.cmd on Windows)
 ./jbang cf-explorer
 ```
 
-> On first remote run JBang asks whether to trust the source; trust `https://github.com/garodriguezlp/`.
+**PowerShell:**
+
+```powershell
+.\jbang.ps1 cf-explorer
+```
+
+> **Corporate Windows note (PowerShell Execution Policy):** if `.\jbang.ps1` is blocked by
+> your organization's default script policy, allow scripts for the current terminal session
+> only (no admin rights required):
+> ```powershell
+> Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+> .\jbang.ps1 cf-explorer
+> ```
+
+<details>
+<summary>Run without cloning (remote JBang)</summary>
+
+```bash
+# Linux / macOS
+curl -Ls https://sh.jbang.dev | bash -s - run cf-explorer@garodriguezlp/cf-explorer
+
+# Windows PowerShell
+iex "& { $(iwr -useb https://ps.jbang.dev) } run cf-explorer@garodriguezlp/cf-explorer"
+
+# Or install onto your PATH (re-run with --force to update)
+jbang app install cf-explorer@garodriguezlp/cf-explorer && cf-explorer
+```
+
+On first remote run JBang asks whether to trust `https://github.com/garodriguezlp/`.
+</details>
 
 ### No foundation? Try the built-in mock
 
-Zero configuration needed — built-in defaults (`http://localhost:9090`, `admin` / `admin`,
-SSH on `2222`) already point at the bundled simulator (4 orgs, 7 spaces, 16 apps):
+Zero configuration needed — defaults (`http://localhost:9090`, `admin` / `admin`, SSH on
+`2222`) already point at the bundled simulator (4 orgs, 7 spaces, 16 apps):
 
 ```bash
-jbang mock-server@garodriguezlp/cf-explorer     # terminal 1  (or ./jbang mock-server)
-jbang cf-explorer@garodriguezlp/cf-explorer     # terminal 2  (or ./jbang cf-explorer)
+./jbang mock-server       # terminal 1  (PowerShell: .\jbang.ps1 mock-server)
+./jbang cf-explorer       # terminal 2  (PowerShell: .\jbang.ps1 cf-explorer)
 ```
 
 ## Features
