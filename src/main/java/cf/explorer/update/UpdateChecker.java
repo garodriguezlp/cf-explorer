@@ -27,7 +27,6 @@ public final class UpdateChecker {
 
   private final String currentVersion;
   private final URI endpoint;
-  private final HttpClient http;
 
   public UpdateChecker(String currentVersion) {
     this(currentVersion, URI.create(LATEST_RELEASE_URL));
@@ -36,8 +35,6 @@ public final class UpdateChecker {
   public UpdateChecker(String currentVersion, URI endpoint) {
     this.currentVersion = Objects.requireNonNull(currentVersion);
     this.endpoint = Objects.requireNonNull(endpoint);
-    this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
-        .followRedirects(HttpClient.Redirect.NORMAL).build();
   }
 
   /**
@@ -50,6 +47,9 @@ public final class UpdateChecker {
       return Optional.empty();
     }
     try {
+      // Built lazily: client/TLS initialisation is costly and must stay off the startup path.
+      HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
+          .followRedirects(HttpClient.Redirect.NORMAL).build();
       HttpRequest request = HttpRequest.newBuilder(endpoint).timeout(Duration.ofSeconds(5))
           .header("Accept", "application/vnd.github+json")
           .header("User-Agent", "cf-explorer/" + currentVersion).GET().build();
