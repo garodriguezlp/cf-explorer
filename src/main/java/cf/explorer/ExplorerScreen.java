@@ -94,6 +94,7 @@ final class ExplorerScreen extends ToolkitApp {
             guid -> LogCache.forApp(client, guid),
             logCaptureService,
             logsClock,
+            clipboard,
             config.env(),
             worker,
             dispatch),

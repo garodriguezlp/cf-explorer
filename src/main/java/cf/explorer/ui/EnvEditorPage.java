@@ -30,20 +30,63 @@ import dev.tamboui.tui.event.KeyEvent;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Consumer;
 
 /**
  * Interactive Cloud Foundry application environment variable editor.
  *
  * <p>Supports live fuzzy/token filtering over variable keys and values, staging new variables
- * ({@code KEY=VALUE} or two-step key then value), in-place pre-filled value updates, staged
+ * ({@code KEY=VALUE} in the full-panel editor), in-place pre-filled value updates, staged
  * deletions, per-step inline confirmations, undo, and atomic batch apply.
  */
 public final class EnvEditorPage implements ShellPage {
-  private enum PromptMode { NONE, NEW_KEY, NEW_VALUE, SET_VALUE }
+  private enum PromptMode { NONE, NEW, SET_VALUE }
+
+  /** What the {@code /copy} flow places on the clipboard for the selected variable. */
+  enum CopyChoice {
+    KEY("Key only"),
+    VALUE("Value only"),
+    EQUALS("KEY=VALUE"),
+    COLON("KEY: VALUE");
+
+    private final String label;
+
+    CopyChoice(String label) {
+      this.label = label;
+    }
+
+    String label() {
+      return label;
+    }
+
+    String render(String key, String value) {
+      return switch (this) {
+        case KEY -> key;
+        case VALUE -> value;
+        case EQUALS -> key + "=" + value;
+        case COLON -> key + ": " + value;
+      };
+    }
+  }
+
+  /** Copies text to the clipboard off the render thread and reports success on it. */
+  @FunctionalInterface
+  public interface Copier {
+    void copy(String text, Consumer<Boolean> onDone);
+  }
 
   private final ApplicationCatalog.App app;
   private final EnvDraft draft;
   private final ShellState defaultShell;
+  private final Copier copier;
+  private boolean copying;
+  private int copyIndex;
+  private boolean viewing;
+  private int viewScroll;
+  private int viewPageSize = 10;
+  private int editWidth = 80;
+  private int editPageSize = 10;
+  private int editScroll;
   private PromptMode promptMode = PromptMode.NONE;
   private ShellState promptShell;
   private String pendingKey = "";
@@ -59,6 +102,12 @@ public final class EnvEditorPage implements ShellPage {
   }
 
   public EnvEditorPage(ApplicationCatalog.App app, EnvDraft draft, ShellState defaultShell) {
+    this(app, draft, defaultShell, null);
+  }
+
+  public EnvEditorPage(
+      ApplicationCatalog.App app, EnvDraft draft, ShellState defaultShell, Copier copier) {
+    this.copier = copier;
     this.app = Objects.requireNonNull(app);
     this.draft = Objects.requireNonNull(draft);
     this.defaultShell = defaultShell;
@@ -78,6 +127,8 @@ public final class EnvEditorPage implements ShellPage {
   }
 
   public Activity startApplying(String label) {
+    copying = false;
+    viewing = false;
     promptMode = PromptMode.NONE;
     promptShell = null;
     applyingActivity = Activity.start(label);
@@ -103,20 +154,25 @@ public final class EnvEditorPage implements ShellPage {
 
   @Override
   public String inputValue() {
+    if (isEditingValue()) {
+      return "Editing above \u00b7 Enter stage \u00b7 Esc cancel \u00b7 F2 clear \u00b7 F4 copy";
+    }
     return promptMode == PromptMode.NONE ? filter : promptInput;
   }
 
   @Override
   public int inputCursor() {
+    if (isEditingValue()) {
+      return -1;
+    }
     return promptMode == PromptMode.NONE ? filterCursor : promptCursor;
   }
 
   @Override
   public String inputTitle() {
     return switch (promptMode) {
-      case NONE -> "Filter";
-      case NEW_KEY -> "New Key (or KEY=VALUE)";
-      case NEW_VALUE -> "Value for " + pendingKey;
+      case NONE -> copying ? "Copy" : viewing ? "View" : "Filter";
+      case NEW -> "New Variable (KEY=VALUE)";
       case SET_VALUE -> "Edit Value for " + pendingKey;
     };
   }
@@ -128,6 +184,11 @@ public final class EnvEditorPage implements ShellPage {
 
   @Override
   public boolean onEscape(ShellState state) {
+    if (copying || viewing) {
+      copying = false;
+      viewing = false;
+      return true;
+    }
     if (promptMode != PromptMode.NONE) {
       cancelPrompt();
       state.showStatus("Cancelled.");
@@ -152,18 +213,18 @@ public final class EnvEditorPage implements ShellPage {
         + (count == 1 ? "change" : "changes") + " for " + app.name() + "?";
   }
 
-  /** Starts the {@code /new} prompt flow (`KEY=VALUE` or two-step key -> value). */
+  /** Starts the {@code /new} full-panel editor, where the text must be {@code KEY=VALUE}. */
   public void beginNew(ShellState state) {
     Objects.requireNonNull(state);
     if (isApplying()) {
       return;
     }
-    promptMode = PromptMode.NEW_KEY;
+    promptMode = PromptMode.NEW;
     promptShell = state;
     pendingKey = "";
     promptInput = "";
     promptCursor = 0;
-    state.showStatus("Enter KEY or KEY=VALUE, then press Enter (Esc to cancel).");
+    state.showStatus("Type KEY=VALUE, then press Enter (Esc to cancel).");
   }
 
   /** Starts the {@code /set} prompt flow with the selected variable's value pre-filled. */
@@ -182,6 +243,100 @@ public final class EnvEditorPage implements ShellPage {
     promptInput = initial;
     promptCursor = initial.length();
     state.showStatus("Edit value for " + current.key() + ", then press Enter (Esc to cancel).");
+  }
+
+  /** Opens the key / value / KEY=VALUE / KEY: VALUE choice for the selected variable. */
+  public void beginCopy(ShellState state) {
+    Objects.requireNonNull(state);
+    if (selected() == null || isApplying() || copier == null) {
+      return;
+    }
+    cancelPrompt();
+    viewing = false;
+    copying = true;
+    copyIndex = 0;
+    state.showStatus("Choose what to copy (Up/Down, Enter or 1-4, Esc to cancel).");
+  }
+
+  /** Shows the full, wrapped value of the selected variable. */
+  public void beginView(ShellState state) {
+    Objects.requireNonNull(state);
+    if (selected() == null || isApplying()) {
+      return;
+    }
+    cancelPrompt();
+    copying = false;
+    viewing = true;
+    viewScroll = 0;
+    state.showStatus("Viewing full value (Up/Down/PgUp/PgDn to scroll, Esc to close).");
+  }
+
+  public boolean isCopying() {
+    return copying;
+  }
+
+  public boolean isViewing() {
+    return viewing;
+  }
+
+  private static String fullValue(Entry entry) {
+    String value = entry.effectiveValue() != null ? entry.effectiveValue() : entry.baselineValue();
+    return value == null ? "" : value;
+  }
+
+  private void commitCopy(CopyChoice choice) {
+    Entry current = selected();
+    ShellState state = defaultShell;
+    copying = false;
+    if (current == null || state == null || copier == null) {
+      return;
+    }
+    String key = current.key();
+    String payload = choice.render(key, fullValue(current));
+    state.showProgress("Copying " + choice.label() + " of " + key + "...");
+    copier.copy(payload, ok -> {
+      if (ok) {
+        state.showSuccess("Copied " + choice.label() + " of " + key + " to the clipboard.");
+      } else {
+        state.showError("Clipboard is unavailable; nothing was copied.");
+      }
+    });
+  }
+
+  private EventResult handleCopyKey(KeyEvent event) {
+    CopyChoice[] choices = CopyChoice.values();
+    if (event.isKey(KeyCode.UP)) {
+      copyIndex = Math.max(0, copyIndex - 1);
+    } else if (event.isKey(KeyCode.DOWN)) {
+      copyIndex = Math.min(choices.length - 1, copyIndex + 1);
+    } else if (event.isKey(KeyCode.ENTER)) {
+      commitCopy(choices[copyIndex]);
+    } else if (event.isTyping() && !event.hasNonShiftModifier()
+        && event.codePoint() >= '1' && event.codePoint() < '1' + choices.length) {
+      commitCopy(choices[event.codePoint() - '1']);
+    } else {
+      return EventResult.UNHANDLED;
+    }
+    return EventResult.HANDLED;
+  }
+
+  private EventResult handleViewKey(KeyEvent event) {
+    if (event.isKey(KeyCode.UP)) {
+      viewScroll = Math.max(0, viewScroll - 1);
+    } else if (event.isKey(KeyCode.DOWN)) {
+      viewScroll++;
+    } else if (event.isKey(KeyCode.PAGE_UP)) {
+      viewScroll = Math.max(0, viewScroll - viewPageSize);
+    } else if (event.isKey(KeyCode.PAGE_DOWN)) {
+      viewScroll += viewPageSize;
+    } else if (event.isKey(KeyCode.HOME)) {
+      viewScroll = 0;
+    } else if (event.isKey(KeyCode.END)) {
+      viewScroll = Integer.MAX_VALUE / 2;
+    } else {
+      return EventResult.UNHANDLED;
+    }
+    return EventResult.HANDLED;
   }
 
   /** Prompts inline confirmation to stage deletion of the selected variable. */
@@ -217,7 +372,12 @@ public final class EnvEditorPage implements ShellPage {
     }
   }
 
+  private boolean isEditingValue() {
+    return promptMode == PromptMode.SET_VALUE || promptMode == PromptMode.NEW;
+  }
+
   private void cancelPrompt() {
+    editScroll = 0;
     promptMode = PromptMode.NONE;
     promptShell = null;
     pendingKey = "";
@@ -233,10 +393,22 @@ public final class EnvEditorPage implements ShellPage {
     if (promptMode != PromptMode.NONE) {
       return handlePromptKey(event);
     }
+    if (copying) {
+      return handleCopyKey(event);
+    }
+    if (viewing) {
+      return handleViewKey(event);
+    }
     return handleFilterAndListKey(event);
   }
 
   private EventResult handlePromptKey(KeyEvent event) {
+    if (isEditingValue()) {
+      EventResult moved = handleValueNavigationKey(event);
+      if (moved != null) {
+        return moved;
+      }
+    }
     if (event.isKey(KeyCode.ENTER)) {
       submitPrompt();
       return EventResult.HANDLED;
@@ -278,14 +450,99 @@ public final class EnvEditorPage implements ShellPage {
     return EventResult.HANDLED;
   }
 
+  /** Keys specific to the full-value editor; {@code null} when the key is a plain edit. */
+  private EventResult handleValueNavigationKey(KeyEvent event) {
+    if (event.isKey(KeyCode.F2)) {
+      promptInput = "";
+      promptCursor = 0;
+    } else if (event.isKey(KeyCode.F3)) {
+      promptInput = promptInput.substring(0, promptCursor);
+    } else if (event.isKey(KeyCode.F4)) {
+      copyEditBuffer();
+    } else if (event.isKey(KeyCode.UP) || event.isKey(KeyCode.DOWN)
+        || event.isKey(KeyCode.PAGE_UP) || event.isKey(KeyCode.PAGE_DOWN)) {
+      int delta = event.isKey(KeyCode.UP) ? -1 : event.isKey(KeyCode.DOWN) ? 1
+          : event.isKey(KeyCode.PAGE_UP) ? -editPageSize : editPageSize;
+      moveCursorRows(delta);
+    } else {
+      return null;
+    }
+    return EventResult.HANDLED;
+  }
+
+  /** Copies the text being edited, so it can be edited elsewhere and pasted back after F2. */
+  private void copyEditBuffer() {
+    ShellState state = promptShell;
+    if (state == null || copier == null) {
+      return;
+    }
+    String label = promptMode == PromptMode.NEW ? "the new variable" : pendingKey;
+    state.showProgress("Copying value of " + label + "...");
+    copier.copy(promptInput, ok -> {
+      if (ok) {
+        state.showSuccess("Copied the current text of " + label
+            + ". Edit it elsewhere, then F2 to clear and paste it back.");
+      } else {
+        state.showError("Clipboard is unavailable; nothing was copied.");
+      }
+    });
+  }
+
+  private void moveCursorRows(int delta) {
+    List<int[]> rows = layoutRows(promptInput, editWidth);
+    int current = rowOf(rows, promptCursor);
+    int target = Math.max(0, Math.min(rows.size() - 1, current + delta));
+    if (target == current) {
+      promptCursor = delta < 0 ? 0 : promptInput.length();
+      return;
+    }
+    int column = promptCursor - rows.get(current)[0];
+    int[] row = rows.get(target);
+    promptCursor = Math.min(row[0] + column, row[1]);
+  }
+
+  /** Splits text into visual rows as {@code {start, end}} offsets, honoring newlines. */
+  static List<int[]> layoutRows(String value, int width) {
+    List<int[]> rows = new ArrayList<>();
+    int lineStart = 0;
+    while (true) {
+      int newline = value.indexOf('\n', lineStart);
+      int lineEnd = newline < 0 ? value.length() : newline;
+      int start = lineStart;
+      do {
+        int end = Math.min(lineEnd, start + width);
+        rows.add(new int[] {start, end});
+        start = end;
+      } while (start < lineEnd);
+      if (newline < 0) {
+        return rows;
+      }
+      lineStart = newline + 1;
+    }
+  }
+
+  static int rowOf(List<int[]> rows, int cursor) {
+    int found = 0;
+    for (int i = 0; i < rows.size(); i++) {
+      if (rows.get(i)[0] <= cursor) {
+        found = i;
+      }
+    }
+    return found;
+  }
+
   private void submitPrompt() {
     ShellState state = promptShell;
     if (state == null) {
       cancelPrompt();
       return;
     }
-    if (promptMode == PromptMode.NEW_KEY) {
+    if (promptMode == PromptMode.NEW) {
       EnvDraft.ParsedInput parsed = EnvDraft.parseNewInput(promptInput);
+      if (!parsed.hasInlineValue()) {
+        state.showError("Use KEY=VALUE: the variable name must be followed by '='.");
+        return;
+      }
       String validationError = EnvDraft.validateKey(parsed.key());
       if (validationError != null) {
         state.showError(validationError);
@@ -297,21 +554,8 @@ public final class EnvEditorPage implements ShellPage {
             + "' already exists. Select it and press Enter or /set to update.");
         return;
       }
-      if (parsed.hasInlineValue()) {
-        String key = parsed.key();
-        String value = parsed.value();
-        cancelPrompt();
-        confirmStageNew(state, key, value);
-      } else {
-        pendingKey = parsed.key();
-        promptMode = PromptMode.NEW_VALUE;
-        promptInput = "";
-        promptCursor = 0;
-        state.showStatus("Enter value for " + pendingKey + ", then press Enter (Esc to cancel).");
-      }
-    } else if (promptMode == PromptMode.NEW_VALUE) {
-      String key = pendingKey;
-      String value = promptInput;
+      String key = parsed.key();
+      String value = parsed.value();
       cancelPrompt();
       confirmStageNew(state, key, value);
     } else if (promptMode == PromptMode.SET_VALUE) {
@@ -414,6 +658,17 @@ public final class EnvEditorPage implements ShellPage {
     List<Entry> visible = draft.filter(filter);
     String title = buildTitle(visible.size(), all.size());
 
+    if (isEditingValue()) {
+      return renderValueEditor(width, height);
+    }
+    if ((copying || viewing) && selected() == null) {
+      copying = false;
+      viewing = false;
+    }
+    if (viewing) {
+      return renderValueView(selected(), width, height);
+    }
+
     if (visible.isEmpty()) {
       Element empty = all.isEmpty()
           ? column(
@@ -450,12 +705,117 @@ public final class EnvEditorPage implements ShellPage {
         .fill();
 
     if (height < 14) {
-      return listPanel;
+      return copying ? renderCopyChoices(visible.get(selectedIdx)) : listPanel;
     }
 
     Entry current = visible.get(selectedIdx);
+    if (copying) {
+      return column(listPanel, renderCopyChoices(current)).fill();
+    }
     Element detailPanel = renderDetail(current, Math.max(20, width - 16));
     return column(listPanel, detailPanel).fill();
+  }
+
+  private Element renderValueEditor(int width, int height) {
+    editWidth = Math.max(10, width - 6);
+    boolean showHint = height >= 6;
+    editPageSize = Math.max(1, height - (showHint ? 3 : 2));
+    List<int[]> rows = layoutRows(promptInput, editWidth);
+    int cursorRow = rowOf(rows, promptCursor);
+    if (cursorRow < editScroll) {
+      editScroll = cursorRow;
+    } else if (cursorRow >= editScroll + editPageSize) {
+      editScroll = cursorRow - editPageSize + 1;
+    }
+    int end = Math.min(rows.size(), editScroll + editPageSize);
+    Style cursorStyle = Style.create().reversed();
+    List<Element> lines = new ArrayList<>();
+    for (int i = editScroll; i < end; i++) {
+      int[] row = rows.get(i);
+      String segment = displayChars(promptInput.substring(row[0], row[1]));
+      if (i != cursorRow) {
+        lines.add(text(" " + segment));
+        continue;
+      }
+      int column = promptCursor - row[0];
+      String before = segment.substring(0, column);
+      String at = column < segment.length() ? segment.substring(column, column + 1) : " ";
+      String after = column < segment.length() ? segment.substring(column + 1) : "";
+      lines.add(richText(Text.from(Line.from(
+          Span.raw(" " + before), Span.styled(at, cursorStyle), Span.raw(after)))));
+    }
+    if (showHint) {
+      lines.add(text(" F2 clear all  |  F3 delete to end  |  F4 copy  |  Home/End  |  "
+          + "Up/Down/PgUp/PgDn  |  Enter stage  |  Esc cancel").dim());
+    }
+    String subject = promptMode == PromptMode.NEW ? " New variable (KEY=VALUE) "
+        : " Edit value of " + pendingKey + " ";
+    String title = subject + promptInput.length() + " chars, row " + (cursorRow + 1)
+        + "/" + rows.size() + " ";
+    return panel(column(lines.toArray(Element[]::new)))
+        .title(title)
+        .rounded()
+        .borderColor(Color.LIGHT_YELLOW)
+        .fill();
+  }
+
+  private static String displayChars(String segment) {
+    return segment.replace('\t', '\u2192');
+  }
+
+  private Element renderCopyChoices(Entry entry) {
+    CopyChoice[] choices = CopyChoice.values();
+    List<Element> lines = new ArrayList<>();
+    for (int i = 0; i < choices.length; i++) {
+      String label = " " + (i + 1) + ". " + choices[i].label();
+      lines.add(i == copyIndex
+          ? text("> " + label.substring(1)).bold().fg(Color.LIGHT_YELLOW)
+          : text(label));
+    }
+    lines.add(text(" Up/Down + Enter, or 1-" + choices.length + "  |  Esc cancel").dim());
+    return panel(column(lines.toArray(Element[]::new)))
+        .title(" Copy " + entry.key() + " ")
+        .rounded()
+        .borderColor(Color.CYAN)
+        .length(lines.size() + 2);
+  }
+
+  private Element renderValueView(Entry entry, int width, int height) {
+    int textWidth = Math.max(10, width - 4);
+    viewPageSize = Math.max(1, height - 2);
+    List<String> wrapped = wrapValue(fullValue(entry), textWidth);
+    int maxScroll = Math.max(0, wrapped.size() - viewPageSize);
+    viewScroll = Math.max(0, Math.min(viewScroll, maxScroll));
+    int end = Math.min(wrapped.size(), viewScroll + viewPageSize);
+    List<Element> lines = new ArrayList<>();
+    for (String line : wrapped.subList(viewScroll, end)) {
+      lines.add(text(" " + line));
+    }
+    String title = " Value of " + entry.key() + "  lines " + (viewScroll + 1) + "-" + end
+        + "/" + wrapped.size() + "  (Esc to close) ";
+    return panel(column(lines.toArray(Element[]::new)))
+        .title(title)
+        .rounded()
+        .borderColor(Color.CYAN)
+        .fill();
+  }
+
+  static List<String> wrapValue(String value, int width) {
+    List<String> out = new ArrayList<>();
+    if (value.isEmpty()) {
+      out.add("<empty>");
+      return out;
+    }
+    for (String line : value.replace("\r\n", "\n").replace('\r', '\n')
+        .replace("\t", "  ").split("\n", -1)) {
+      if (line.isEmpty()) {
+        out.add("");
+      }
+      for (int i = 0; i < line.length(); i += width) {
+        out.add(line.substring(i, Math.min(line.length(), i + width)));
+      }
+    }
+    return out;
   }
 
   private String buildTitle(int visibleCount, int totalCount) {
@@ -588,7 +948,7 @@ public final class EnvEditorPage implements ShellPage {
       Color color = entry.kind() == ChangeKind.ADDED ? Color.LIGHT_GREEN : Color.WHITE;
       lines.add(text(" Value:    " + previewInline(entry.effectiveValue(), maxValueWidth))
           .fg(color));
-      String hints = " Enter or /set edit  |  /new Ctrl+N  |  /delete"
+      String hints = " Enter or /set edit  |  /copy  |  /view  |  /new Ctrl+N  |  /delete"
           + (entry.isChanged() ? "  |  /undo" : "")
           + (draft.hasChanges() ? "  |  /apply Ctrl+Y" : "");
       lines.add(text(hints).dim());
