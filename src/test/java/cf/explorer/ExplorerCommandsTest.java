@@ -537,14 +537,14 @@ class ExplorerCommandsTest {
     ShellView.handleKey(KeyEvent.ofChar('y'), state, () -> {});
     assertTrue(render(state).contains("Env: billing-api  4/4"));
 
-    // Stage a second new variable via two-step Key -> Value flow, then undo it with /undo
+    // A name without '=' is rejected; KEY=VALUE stages, and /undo reverts it
     ShellView.handleKey(KeyEvent.ofChar('n', KeyModifiers.CTRL), state, () -> {});
     for (char c : "TEMP_FLAG".toCharArray()) {
       ShellView.handleKey(KeyEvent.ofChar(c), state, () -> {});
     }
     ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});
-    assertTrue(render(state).contains("Value for TEMP_FLAG"));
-    for (char c : "enabled".toCharArray()) {
+    assertTrue(state.status().contains("must be followed by '='"), state.status());
+    for (char c : "=enabled".toCharArray()) {
       ShellView.handleKey(KeyEvent.ofChar(c), state, () -> {});
     }
     ShellView.handleKey(KeyEvent.ofKey(KeyCode.ENTER), state, () -> {});

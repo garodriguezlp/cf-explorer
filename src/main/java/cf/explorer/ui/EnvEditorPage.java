@@ -36,11 +36,11 @@ import java.util.function.Consumer;
  * Interactive Cloud Foundry application environment variable editor.
  *
  * <p>Supports live fuzzy/token filtering over variable keys and values, staging new variables
- * ({@code KEY=VALUE} or two-step key then value), in-place pre-filled value updates, staged
+ * ({@code KEY=VALUE} in the full-panel editor), in-place pre-filled value updates, staged
  * deletions, per-step inline confirmations, undo, and atomic batch apply.
  */
 public final class EnvEditorPage implements ShellPage {
-  private enum PromptMode { NONE, NEW_KEY, NEW_VALUE, SET_VALUE }
+  private enum PromptMode { NONE, NEW, SET_VALUE }
 
   /** What the {@code /copy} flow places on the clipboard for the selected variable. */
   enum CopyChoice {
@@ -172,8 +172,7 @@ public final class EnvEditorPage implements ShellPage {
   public String inputTitle() {
     return switch (promptMode) {
       case NONE -> copying ? "Copy" : viewing ? "View" : "Filter";
-      case NEW_KEY -> "New Key (or KEY=VALUE)";
-      case NEW_VALUE -> "Value for " + pendingKey;
+      case NEW -> "New Variable (KEY=VALUE)";
       case SET_VALUE -> "Edit Value for " + pendingKey;
     };
   }
@@ -214,18 +213,18 @@ public final class EnvEditorPage implements ShellPage {
         + (count == 1 ? "change" : "changes") + " for " + app.name() + "?";
   }
 
-  /** Starts the {@code /new} prompt flow (`KEY=VALUE` or two-step key -> value). */
+  /** Starts the {@code /new} full-panel editor, where the text must be {@code KEY=VALUE}. */
   public void beginNew(ShellState state) {
     Objects.requireNonNull(state);
     if (isApplying()) {
       return;
     }
-    promptMode = PromptMode.NEW_KEY;
+    promptMode = PromptMode.NEW;
     promptShell = state;
     pendingKey = "";
     promptInput = "";
     promptCursor = 0;
-    state.showStatus("Enter KEY or KEY=VALUE, then press Enter (Esc to cancel).");
+    state.showStatus("Type KEY=VALUE, then press Enter (Esc to cancel).");
   }
 
   /** Starts the {@code /set} prompt flow with the selected variable's value pre-filled. */
@@ -374,7 +373,7 @@ public final class EnvEditorPage implements ShellPage {
   }
 
   private boolean isEditingValue() {
-    return promptMode == PromptMode.SET_VALUE || promptMode == PromptMode.NEW_VALUE;
+    return promptMode == PromptMode.SET_VALUE || promptMode == PromptMode.NEW;
   }
 
   private void cancelPrompt() {
@@ -477,10 +476,11 @@ public final class EnvEditorPage implements ShellPage {
     if (state == null || copier == null) {
       return;
     }
-    state.showProgress("Copying value of " + pendingKey + "...");
+    String label = promptMode == PromptMode.NEW ? "the new variable" : pendingKey;
+    state.showProgress("Copying value of " + label + "...");
     copier.copy(promptInput, ok -> {
       if (ok) {
-        state.showSuccess("Copied the current text of " + pendingKey
+        state.showSuccess("Copied the current text of " + label
             + ". Edit it elsewhere, then F2 to clear and paste it back.");
       } else {
         state.showError("Clipboard is unavailable; nothing was copied.");
@@ -537,8 +537,12 @@ public final class EnvEditorPage implements ShellPage {
       cancelPrompt();
       return;
     }
-    if (promptMode == PromptMode.NEW_KEY) {
+    if (promptMode == PromptMode.NEW) {
       EnvDraft.ParsedInput parsed = EnvDraft.parseNewInput(promptInput);
+      if (!parsed.hasInlineValue()) {
+        state.showError("Use KEY=VALUE: the variable name must be followed by '='.");
+        return;
+      }
       String validationError = EnvDraft.validateKey(parsed.key());
       if (validationError != null) {
         state.showError(validationError);
@@ -550,21 +554,8 @@ public final class EnvEditorPage implements ShellPage {
             + "' already exists. Select it and press Enter or /set to update.");
         return;
       }
-      if (parsed.hasInlineValue()) {
-        String key = parsed.key();
-        String value = parsed.value();
-        cancelPrompt();
-        confirmStageNew(state, key, value);
-      } else {
-        pendingKey = parsed.key();
-        promptMode = PromptMode.NEW_VALUE;
-        promptInput = "";
-        promptCursor = 0;
-        state.showStatus("Enter value for " + pendingKey + ", then press Enter (Esc to cancel).");
-      }
-    } else if (promptMode == PromptMode.NEW_VALUE) {
-      String key = pendingKey;
-      String value = promptInput;
+      String key = parsed.key();
+      String value = parsed.value();
       cancelPrompt();
       confirmStageNew(state, key, value);
     } else if (promptMode == PromptMode.SET_VALUE) {
@@ -727,7 +718,8 @@ public final class EnvEditorPage implements ShellPage {
 
   private Element renderValueEditor(int width, int height) {
     editWidth = Math.max(10, width - 6);
-    editPageSize = Math.max(1, height - 3);
+    boolean showHint = height >= 6;
+    editPageSize = Math.max(1, height - (showHint ? 3 : 2));
     List<int[]> rows = layoutRows(promptInput, editWidth);
     int cursorRow = rowOf(rows, promptCursor);
     if (cursorRow < editScroll) {
@@ -752,11 +744,14 @@ public final class EnvEditorPage implements ShellPage {
       lines.add(richText(Text.from(Line.from(
           Span.raw(" " + before), Span.styled(at, cursorStyle), Span.raw(after)))));
     }
-    lines.add(text(" F2 clear all  |  F3 delete to end  |  F4 copy  |  Home/End  |  Up/Down/PgUp/PgDn  "
-        + "|  Enter stage  |  Esc cancel").dim());
-    String title = (promptMode == PromptMode.NEW_VALUE ? " New value for " : " Edit value of ")
-        + pendingKey + "  " + promptInput.length() + " chars, " + rows.size() + " rows "
-        + "(row " + (cursorRow + 1) + ") ";
+    if (showHint) {
+      lines.add(text(" F2 clear all  |  F3 delete to end  |  F4 copy  |  Home/End  |  "
+          + "Up/Down/PgUp/PgDn  |  Enter stage  |  Esc cancel").dim());
+    }
+    String subject = promptMode == PromptMode.NEW ? " New variable (KEY=VALUE) "
+        : " Edit value of " + pendingKey + " ";
+    String title = subject + promptInput.length() + " chars, row " + (cursorRow + 1)
+        + "/" + rows.size() + " ";
     return panel(column(lines.toArray(Element[]::new)))
         .title(title)
         .rounded()
