@@ -10,6 +10,7 @@ import cf.explorer.catalog.ApplicationCatalog;
 import cf.explorer.env.EnvDraft;
 import cf.explorer.env.EnvDraft.ChangeKind;
 import cf.explorer.env.EnvDraft.Entry;
+import cf.explorer.env.JsonFormatter;
 import cf.explorer.model.Activity;
 import cf.explorer.model.ShellPage;
 import cf.explorer.model.ShellState;
@@ -783,13 +784,20 @@ public final class EnvEditorPage implements ShellPage {
   private Element renderValueView(Entry entry, int width, int height) {
     int textWidth = Math.max(10, width - 4);
     viewPageSize = Math.max(1, height - 2);
-    List<String> wrapped = wrapValue(fullValue(entry), textWidth);
+    String value = fullValue(entry);
+    List<List<Span>> wrapped = new ArrayList<>();
+    JsonFormatter.pretty(value).ifPresentOrElse(
+        json -> wrapped.addAll(JsonHighlighter.wrap(json, textWidth)),
+        () -> wrapValue(value, textWidth).forEach(l -> wrapped.add(List.of(Span.raw(l)))));
     int maxScroll = Math.max(0, wrapped.size() - viewPageSize);
     viewScroll = Math.max(0, Math.min(viewScroll, maxScroll));
     int end = Math.min(wrapped.size(), viewScroll + viewPageSize);
     List<Element> lines = new ArrayList<>();
-    for (String line : wrapped.subList(viewScroll, end)) {
-      lines.add(text(" " + line));
+    for (List<Span> row : wrapped.subList(viewScroll, end)) {
+      List<Span> spans = new ArrayList<>(row.size() + 1);
+      spans.add(Span.raw(" "));
+      spans.addAll(row);
+      lines.add(richText(Text.from(Line.from(spans))));
     }
     String title = " Value of " + entry.key() + "  lines " + (viewScroll + 1) + "-" + end
         + "/" + wrapped.size() + "  (Esc to close) ";
