@@ -366,6 +366,36 @@ class ShellViewTest {
   }
 
   @Test
+  void envEditorValueEditorClearsAndNavigatesLongValues() {
+    EnvDraft draft = new EnvDraft(Map.of("KEY", "x".repeat(300)));
+    var app = new ApplicationCatalog.App("one", "app", "STARTED", "s", "space", "o", "org",
+        "2024-01-01", "2024-01-02");
+    ShellState state = state(List.of());
+    EnvEditorPage editor = new EnvEditorPage(app, draft, state);
+    state.openPage(editor);
+
+    editor.beginSet(state);
+    assertTrue(render(state, 80, 24).contains("300 chars"));
+    keys(state, KeyCode.F2);
+    keys(state, "new/value");
+    assertTrue(render(state, 80, 24).contains("9 chars"));
+    keys(state, KeyCode.ENTER);
+    keys(state, "y");
+
+    assertEquals("new/value", draft.entry("KEY").effectiveValue());
+  }
+
+  @Test
+  void layoutRowsWrapsAtWidthAndNewlinesAndMapsCursor() {
+    var rows = EnvEditorPage.layoutRows("abcdef\ngh", 4);
+    assertEquals(3, rows.size());
+    assertEquals(2, EnvEditorPage.rowOf(rows, 8));
+    assertEquals(0, EnvEditorPage.rowOf(rows, 3));
+    assertEquals(1, EnvEditorPage.rowOf(rows, 4));
+    assertEquals(1, EnvEditorPage.rowOf(rows, 6));
+  }
+
+  @Test
   void wrapValueSplitsLongAndMultilineValues() {
     assertEquals(List.of("abcd", "ef", "gh"), EnvEditorPage.wrapValue("abcdef\r\ngh", 4));
     assertEquals(List.of("<empty>"), EnvEditorPage.wrapValue("", 4));

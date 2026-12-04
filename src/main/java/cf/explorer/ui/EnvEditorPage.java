@@ -84,6 +84,9 @@ public final class EnvEditorPage implements ShellPage {
   private boolean viewing;
   private int viewScroll;
   private int viewPageSize = 10;
+  private int editWidth = 80;
+  private int editPageSize = 10;
+  private int editScroll;
   private PromptMode promptMode = PromptMode.NONE;
   private ShellState promptShell;
   private String pendingKey = "";
@@ -151,11 +154,17 @@ public final class EnvEditorPage implements ShellPage {
 
   @Override
   public String inputValue() {
+    if (isEditingValue()) {
+      return "Editing above \u00b7 Enter stage \u00b7 Esc cancel \u00b7 F2 clear all";
+    }
     return promptMode == PromptMode.NONE ? filter : promptInput;
   }
 
   @Override
   public int inputCursor() {
+    if (isEditingValue()) {
+      return -1;
+    }
     return promptMode == PromptMode.NONE ? filterCursor : promptCursor;
   }
 
@@ -364,7 +373,12 @@ public final class EnvEditorPage implements ShellPage {
     }
   }
 
+  private boolean isEditingValue() {
+    return promptMode == PromptMode.SET_VALUE || promptMode == PromptMode.NEW_VALUE;
+  }
+
   private void cancelPrompt() {
+    editScroll = 0;
     promptMode = PromptMode.NONE;
     promptShell = null;
     pendingKey = "";
@@ -390,6 +404,12 @@ public final class EnvEditorPage implements ShellPage {
   }
 
   private EventResult handlePromptKey(KeyEvent event) {
+    if (isEditingValue()) {
+      EventResult moved = handleValueNavigationKey(event);
+      if (moved != null) {
+        return moved;
+      }
+    }
     if (event.isKey(KeyCode.ENTER)) {
       submitPrompt();
       return EventResult.HANDLED;
@@ -429,6 +449,67 @@ public final class EnvEditorPage implements ShellPage {
       return EventResult.HANDLED;
     }
     return EventResult.HANDLED;
+  }
+
+  /** Keys specific to the full-value editor; {@code null} when the key is a plain edit. */
+  private EventResult handleValueNavigationKey(KeyEvent event) {
+    if (event.isKey(KeyCode.F2)) {
+      promptInput = "";
+      promptCursor = 0;
+    } else if (event.isKey(KeyCode.F3)) {
+      promptInput = promptInput.substring(0, promptCursor);
+    } else if (event.isKey(KeyCode.UP) || event.isKey(KeyCode.DOWN)
+        || event.isKey(KeyCode.PAGE_UP) || event.isKey(KeyCode.PAGE_DOWN)) {
+      int delta = event.isKey(KeyCode.UP) ? -1 : event.isKey(KeyCode.DOWN) ? 1
+          : event.isKey(KeyCode.PAGE_UP) ? -editPageSize : editPageSize;
+      moveCursorRows(delta);
+    } else {
+      return null;
+    }
+    return EventResult.HANDLED;
+  }
+
+  private void moveCursorRows(int delta) {
+    List<int[]> rows = layoutRows(promptInput, editWidth);
+    int current = rowOf(rows, promptCursor);
+    int target = Math.max(0, Math.min(rows.size() - 1, current + delta));
+    if (target == current) {
+      promptCursor = delta < 0 ? 0 : promptInput.length();
+      return;
+    }
+    int column = promptCursor - rows.get(current)[0];
+    int[] row = rows.get(target);
+    promptCursor = Math.min(row[0] + column, row[1]);
+  }
+
+  /** Splits text into visual rows as {@code {start, end}} offsets, honoring newlines. */
+  static List<int[]> layoutRows(String value, int width) {
+    List<int[]> rows = new ArrayList<>();
+    int lineStart = 0;
+    while (true) {
+      int newline = value.indexOf('\n', lineStart);
+      int lineEnd = newline < 0 ? value.length() : newline;
+      int start = lineStart;
+      do {
+        int end = Math.min(lineEnd, start + width);
+        rows.add(new int[] {start, end});
+        start = end;
+      } while (start < lineEnd);
+      if (newline < 0) {
+        return rows;
+      }
+      lineStart = newline + 1;
+    }
+  }
+
+  static int rowOf(List<int[]> rows, int cursor) {
+    int found = 0;
+    for (int i = 0; i < rows.size(); i++) {
+      if (rows.get(i)[0] <= cursor) {
+        found = i;
+      }
+    }
+    return found;
   }
 
   private void submitPrompt() {
@@ -567,6 +648,9 @@ public final class EnvEditorPage implements ShellPage {
     List<Entry> visible = draft.filter(filter);
     String title = buildTitle(visible.size(), all.size());
 
+    if (isEditingValue()) {
+      return renderValueEditor(width, height);
+    }
     if ((copying || viewing) && selected() == null) {
       copying = false;
       viewing = false;
@@ -620,6 +704,49 @@ public final class EnvEditorPage implements ShellPage {
     }
     Element detailPanel = renderDetail(current, Math.max(20, width - 16));
     return column(listPanel, detailPanel).fill();
+  }
+
+  private Element renderValueEditor(int width, int height) {
+    editWidth = Math.max(10, width - 6);
+    editPageSize = Math.max(1, height - 3);
+    List<int[]> rows = layoutRows(promptInput, editWidth);
+    int cursorRow = rowOf(rows, promptCursor);
+    if (cursorRow < editScroll) {
+      editScroll = cursorRow;
+    } else if (cursorRow >= editScroll + editPageSize) {
+      editScroll = cursorRow - editPageSize + 1;
+    }
+    int end = Math.min(rows.size(), editScroll + editPageSize);
+    Style cursorStyle = Style.create().reversed();
+    List<Element> lines = new ArrayList<>();
+    for (int i = editScroll; i < end; i++) {
+      int[] row = rows.get(i);
+      String segment = displayChars(promptInput.substring(row[0], row[1]));
+      if (i != cursorRow) {
+        lines.add(text(" " + segment));
+        continue;
+      }
+      int column = promptCursor - row[0];
+      String before = segment.substring(0, column);
+      String at = column < segment.length() ? segment.substring(column, column + 1) : " ";
+      String after = column < segment.length() ? segment.substring(column + 1) : "";
+      lines.add(richText(Text.from(Line.from(
+          Span.raw(" " + before), Span.styled(at, cursorStyle), Span.raw(after)))));
+    }
+    lines.add(text(" F2 clear all  |  F3 delete to end  |  Home/End  |  Up/Down/PgUp/PgDn  "
+        + "|  Enter stage  |  Esc cancel").dim());
+    String title = (promptMode == PromptMode.NEW_VALUE ? " New value for " : " Edit value of ")
+        + pendingKey + "  " + promptInput.length() + " chars, " + rows.size() + " rows "
+        + "(row " + (cursorRow + 1) + ") ";
+    return panel(column(lines.toArray(Element[]::new)))
+        .title(title)
+        .rounded()
+        .borderColor(Color.LIGHT_YELLOW)
+        .fill();
+  }
+
+  private static String displayChars(String segment) {
+    return segment.replace('\t', '\u2192');
   }
 
   private Element renderCopyChoices(Entry entry) {

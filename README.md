@@ -104,7 +104,7 @@ Type to filter, `/` for commands, `Tab` to complete, `Esc` to go back, `Ctrl+C` 
 
 | Command | Key | What it does |
 |---|---|---|
-| `/env` | `Ctrl+L` | Search, add, edit, delete env vars; stage changes, then `/apply`. In the editor, `/copy` copies the key, value, `KEY=VALUE` or `KEY: VALUE`; `/view` shows the full wrapped value |
+| `/env` | `Ctrl+L` | Search, add, edit, delete env vars; stage changes, then `/apply`. In the editor, `/copy` copies the key, value, `KEY=VALUE` or `KEY: VALUE`; `/view` shows the full wrapped value; `/set` edits it in a full-panel editor with a visible cursor (`F2` clear all, `F3` delete to end) |
 | `/export` | `Ctrl+E` | Write `envs/<app>-<timestamp>.env` (Raw or Normalized names), optionally fetch `TRUSTSTORE` over SSH |
 | `/keystore` | `Ctrl+K` | Decode the base64 JKS, save it with a `.password` sidecar, list certificates |
 | `/truststore` | | Download the CA truststore over CF SSH, verify, inspect, optionally convert to JKS |
