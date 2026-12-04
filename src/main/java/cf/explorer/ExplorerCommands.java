@@ -26,6 +26,7 @@ import cf.explorer.truststore.TruststoreService;
 import cf.explorer.ui.AppDeletePage;
 import cf.explorer.ui.AppLogsPage;
 import cf.explorer.ui.ApplicationCatalogPage;
+import cf.explorer.io.ClipboardSupport;
 import cf.explorer.ui.EnvEditorPage;
 import cf.explorer.ui.EnvExportPage;
 import cf.explorer.ui.ErrorMessages;
@@ -217,6 +218,30 @@ public final class ExplorerCommands {
       String envProfile,
       Executor worker,
       Consumer<Runnable> dispatch) {
+    return create(catalogPage, refreshLoader, envExportService, cfWebUrl, browserLauncher,
+        keystoreService, lifecycleService, envEditorService, deletionService, truststoreService,
+        appLogs, logCaptureService, logsClock, ClipboardSupport.system(), envProfile, worker,
+        dispatch);
+  }
+
+  static List<ShellCommand> create(
+      ApplicationCatalogPage catalogPage,
+      ApplicationCatalogPage.ProgressLoader refreshLoader,
+      EnvExportService envExportService,
+      String cfWebUrl,
+      BrowserLauncher browserLauncher,
+      KeystoreService keystoreService,
+      AppLifecycleService lifecycleService,
+      EnvEditorService envEditorService,
+      AppDeletionService deletionService,
+      TruststoreService truststoreService,
+      Function<String, LogCache> appLogs,
+      LogCaptureService logCaptureService,
+      Clock logsClock,
+      ClipboardSupport clipboard,
+      String envProfile,
+      Executor worker,
+      Consumer<Runnable> dispatch) {
     Objects.requireNonNull(catalogPage);
     Objects.requireNonNull(refreshLoader);
     Objects.requireNonNull(envExportService);
@@ -225,6 +250,17 @@ public final class ExplorerCommands {
     Objects.requireNonNull(keystoreService);
     Objects.requireNonNull(worker);
     Objects.requireNonNull(dispatch);
+
+    EnvEditorPage.Copier copier = (text, onDone) -> {
+      try {
+        worker.execute(() -> {
+          boolean ok = clipboard.copy(text);
+          dispatch.accept(() -> onDone.accept(ok));
+        });
+      } catch (RejectedExecutionException ex) {
+        onDone.accept(false);
+      }
+    };
 
     List<ShellCommand> commands = new ArrayList<>();
     if (envEditorService != null) {
@@ -241,7 +277,7 @@ public final class ExplorerCommands {
             state.openAsyncPage("Loading environment for " + app.name(), () -> {
               try (var opMdc = MDC.putCloseable("op", "env");
                    var appMdc = MDC.putCloseable("app", app.name())) {
-                return new EnvEditorPage(app, envEditorService.loadDraft(app), state);
+                return new EnvEditorPage(app, envEditorService.loadDraft(app), state, copier);
               } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
                 throw new CompletionException(ex);
@@ -415,6 +451,34 @@ public final class ExplorerCommands {
             EnvEditorPage ed = activeEnvEditor(state);
             if (ed != null && !ed.isApplying() && ed.selected() != null) {
               ed.beginSet(state);
+            }
+          }));
+    }
+    if (envEditorService != null) {
+      commands.add(new ShellCommand(
+          "copy",
+          "Copy key, value, or both of the selected environment variable",
+          state -> {
+            EnvEditorPage ed = activeEnvEditor(state);
+            return ed != null && !ed.isApplying() && ed.selected() != null;
+          },
+          state -> {
+            EnvEditorPage ed = activeEnvEditor(state);
+            if (ed != null && !ed.isApplying() && ed.selected() != null) {
+              ed.beginCopy(state);
+            }
+          }));
+      commands.add(new ShellCommand(
+          "view",
+          "View the full value of the selected environment variable",
+          state -> {
+            EnvEditorPage ed = activeEnvEditor(state);
+            return ed != null && !ed.isApplying() && ed.selected() != null;
+          },
+          state -> {
+            EnvEditorPage ed = activeEnvEditor(state);
+            if (ed != null && !ed.isApplying() && ed.selected() != null) {
+              ed.beginView(state);
             }
           }));
     }

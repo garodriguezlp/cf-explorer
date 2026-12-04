@@ -486,7 +486,7 @@ class ExplorerCommandsTest {
 
     // Inside /env, contextual commands replace catalog commands
     type(state, "/");
-    assertEquals(List.of("new", "set", "delete", "back", "quit"),
+    assertEquals(List.of("new", "set", "copy", "view", "delete", "back", "quit"),
         state.suggestions().stream().map(ShellCommand::name).toList());
     state.cancel();
 

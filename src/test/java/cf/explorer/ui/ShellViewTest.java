@@ -25,6 +25,7 @@ import dev.tamboui.tui.event.KeyCode;
 import dev.tamboui.tui.event.KeyEvent;
 import dev.tamboui.tui.event.KeyModifiers;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.ArrayDeque;
@@ -331,6 +332,43 @@ class ShellViewTest {
     keys(state, "empty");
     assertRowColors(renderBuffer(state, 100, 24), "<empty>", Color.WHITE, Color.WHITE,
         Color.WHITE, Color.WHITE, Color.WHITE, Color.WHITE, Color.WHITE);
+  }
+
+  @Test
+  void envEditorCopyOffersKeyValueAndJoinedFormats() {
+    EnvDraft draft = new EnvDraft(Map.of("KEY", "va=lue"));
+    var app = new ApplicationCatalog.App("one", "app", "STARTED", "s", "space", "o", "org",
+        "2024-01-01", "2024-01-02");
+    List<String> copied = new ArrayList<>();
+    ShellState state = state(List.of());
+    EnvEditorPage editor = new EnvEditorPage(app, draft, state,
+        (text, done) -> {
+          copied.add(text);
+          done.accept(true);
+        });
+    state.openPage(editor);
+
+    editor.beginCopy(state);
+    assertTrue(editor.isCopying());
+    keys(state, "3");
+    editor.beginCopy(state);
+    keys(state, KeyCode.DOWN);
+    keys(state, KeyCode.DOWN);
+    keys(state, KeyCode.DOWN);
+    keys(state, KeyCode.ENTER);
+    editor.beginCopy(state);
+    keys(state, "2");
+    editor.beginCopy(state);
+    keys(state, KeyCode.ESCAPE);
+
+    assertEquals(List.of("KEY=va=lue", "KEY: va=lue", "va=lue"), copied);
+    assertFalse(editor.isCopying());
+  }
+
+  @Test
+  void wrapValueSplitsLongAndMultilineValues() {
+    assertEquals(List.of("abcd", "ef", "gh"), EnvEditorPage.wrapValue("abcdef\r\ngh", 4));
+    assertEquals(List.of("<empty>"), EnvEditorPage.wrapValue("", 4));
   }
 
   private static void assertRowColors(Buffer buffer, String text, Color... colors) {
