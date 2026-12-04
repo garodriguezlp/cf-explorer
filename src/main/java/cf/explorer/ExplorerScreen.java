@@ -18,6 +18,7 @@ import cf.explorer.logs.LogCaptureService;
 import cf.explorer.model.ShellState;
 import cf.explorer.truststore.AppSshClient;
 import cf.explorer.truststore.TruststoreService;
+import cf.explorer.update.UpdateChecker;
 import cf.explorer.ui.ApplicationCatalogPage;
 import cf.explorer.ui.ShellView;
 import dev.tamboui.toolkit.app.ToolkitApp;
@@ -46,9 +47,16 @@ final class ExplorerScreen extends ToolkitApp {
     return thread;
   });
   private final ShellState state;
+  private final UpdateChecker updateChecker;
 
   ExplorerScreen(ExplorerConfig config) {
+    this(config, null);
+  }
+
+  /** {@code updateChecker} may be null to skip the startup release check. */
+  ExplorerScreen(ExplorerConfig config, UpdateChecker updateChecker) {
     this.config = Objects.requireNonNull(config);
+    this.updateChecker = updateChecker;
     CloudFoundryCatalogClient client = new CloudFoundryCatalogClient(
         config.uaaUrl(), config.cfApiUrl(), config.cfUsername(), config.cfPassword(),
         config.skipSslValidation());
@@ -111,6 +119,20 @@ final class ExplorerScreen extends ToolkitApp {
         ForkJoinPool.commonPool(),
         action -> runner().runOnRenderThread(action),
         () -> !state.quitRequested());
+    checkForUpdate();
+  }
+
+  private void checkForUpdate() {
+    if (updateChecker == null) {
+      return;
+    }
+    ForkJoinPool.commonPool().execute(() -> updateChecker.check().ifPresent(release ->
+        runner().runOnRenderThread(() -> {
+          if (!state.quitRequested()) {
+            state.showUpdateAvailable("Update available: v" + release.version()
+                + " \u2014 download at " + release.url());
+          }
+        })));
   }
 
   @Override
