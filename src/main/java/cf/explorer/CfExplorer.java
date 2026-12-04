@@ -30,6 +30,7 @@
 //SOURCES config/ExplorerConfig.java
 //SOURCES env/EnvDraft.java
 //SOURCES env/EnvEditorService.java
+//SOURCES env/JsonFormatter.java
 //SOURCES export/EnvExportService.java
 //SOURCES export/EnvFileWriter.java
 //SOURCES export/EnvKeyNormalizer.java
@@ -66,6 +67,7 @@
 //SOURCES ui/ExportModePage.java
 //SOURCES ui/ExportTruststorePage.java
 //SOURCES ui/KeystoreViewPage.java
+//SOURCES ui/JsonHighlighter.java
 //SOURCES ui/LoadingView.java
 //SOURCES ui/ShellView.java
 //SOURCES ui/TruststoreConvertPage.java
