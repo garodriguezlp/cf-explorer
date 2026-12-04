@@ -371,11 +371,17 @@ class ShellViewTest {
     var app = new ApplicationCatalog.App("one", "app", "STARTED", "s", "space", "o", "org",
         "2024-01-01", "2024-01-02");
     ShellState state = state(List.of());
-    EnvEditorPage editor = new EnvEditorPage(app, draft, state);
+    List<String> copied = new ArrayList<>();
+    EnvEditorPage editor = new EnvEditorPage(app, draft, state, (text, done) -> {
+      copied.add(text);
+      done.accept(true);
+    });
     state.openPage(editor);
 
     editor.beginSet(state);
     assertTrue(render(state, 80, 24).contains("300 chars"));
+    keys(state, KeyCode.F4);
+    assertEquals(List.of("x".repeat(300)), copied);
     keys(state, KeyCode.F2);
     keys(state, "new/value");
     assertTrue(render(state, 80, 24).contains("9 chars"));

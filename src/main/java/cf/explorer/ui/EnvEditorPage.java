@@ -155,7 +155,7 @@ public final class EnvEditorPage implements ShellPage {
   @Override
   public String inputValue() {
     if (isEditingValue()) {
-      return "Editing above \u00b7 Enter stage \u00b7 Esc cancel \u00b7 F2 clear all";
+      return "Editing above \u00b7 Enter stage \u00b7 Esc cancel \u00b7 F2 clear \u00b7 F4 copy";
     }
     return promptMode == PromptMode.NONE ? filter : promptInput;
   }
@@ -458,6 +458,8 @@ public final class EnvEditorPage implements ShellPage {
       promptCursor = 0;
     } else if (event.isKey(KeyCode.F3)) {
       promptInput = promptInput.substring(0, promptCursor);
+    } else if (event.isKey(KeyCode.F4)) {
+      copyEditBuffer();
     } else if (event.isKey(KeyCode.UP) || event.isKey(KeyCode.DOWN)
         || event.isKey(KeyCode.PAGE_UP) || event.isKey(KeyCode.PAGE_DOWN)) {
       int delta = event.isKey(KeyCode.UP) ? -1 : event.isKey(KeyCode.DOWN) ? 1
@@ -467,6 +469,23 @@ public final class EnvEditorPage implements ShellPage {
       return null;
     }
     return EventResult.HANDLED;
+  }
+
+  /** Copies the text being edited, so it can be edited elsewhere and pasted back after F2. */
+  private void copyEditBuffer() {
+    ShellState state = promptShell;
+    if (state == null || copier == null) {
+      return;
+    }
+    state.showProgress("Copying value of " + pendingKey + "...");
+    copier.copy(promptInput, ok -> {
+      if (ok) {
+        state.showSuccess("Copied the current text of " + pendingKey
+            + ". Edit it elsewhere, then F2 to clear and paste it back.");
+      } else {
+        state.showError("Clipboard is unavailable; nothing was copied.");
+      }
+    });
   }
 
   private void moveCursorRows(int delta) {
@@ -733,7 +752,7 @@ public final class EnvEditorPage implements ShellPage {
       lines.add(richText(Text.from(Line.from(
           Span.raw(" " + before), Span.styled(at, cursorStyle), Span.raw(after)))));
     }
-    lines.add(text(" F2 clear all  |  F3 delete to end  |  Home/End  |  Up/Down/PgUp/PgDn  "
+    lines.add(text(" F2 clear all  |  F3 delete to end  |  F4 copy  |  Home/End  |  Up/Down/PgUp/PgDn  "
         + "|  Enter stage  |  Esc cancel").dim());
     String title = (promptMode == PromptMode.NEW_VALUE ? " New value for " : " Edit value of ")
         + pendingKey + "  " + promptInput.length() + " chars, " + rows.size() + " rows "
