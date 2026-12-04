@@ -295,4 +295,21 @@ class CfExplorerTest {
     new CommandLine(enabled).parseArgs("--debug");
     assertTrue(enabled.buildConfig(sysProps::get, k -> null).debug());
   }
+
+  @Test
+  void updateCheckCanBeDisabledByEnvironmentAndOverriddenByFlag() {
+    Map<String, String> off = Map.of("CF_UPDATE_CHECK", "false");
+
+    CfExplorer app = new CfExplorer();
+    new CommandLine(app).parseArgs();
+    assertTrue(app.updateCheckEnabled(k -> null, k -> null));
+
+    CfExplorer prod = new CfExplorer();
+    new CommandLine(prod).parseArgs("--env", "prod");
+    assertFalse(prod.updateCheckEnabled(k -> null, Map.of("CF_UPDATE_CHECK_PROD", "false")::get));
+
+    CfExplorer flagged = new CfExplorer();
+    new CommandLine(flagged).parseArgs("--update-check");
+    assertTrue(flagged.updateCheckEnabled(k -> null, off::get));
+  }
 }

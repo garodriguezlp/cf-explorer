@@ -136,7 +136,7 @@ You can pass options as flags, environment variables, or save defaults in
 | `--cf-web-url` | `CF_WEB_URL` | `http://localhost:9090` |
 | `--[no-]skip-ssl-validation` | `CF_SKIP_SSL_VALIDATION` | `false` (TLS verified) |
 | `--[no-]debug` | `CF_DEBUG` | `false` |
-| `--[no-]update-check` | | `true` (startup check for a newer GitHub release) |
+| `--[no-]update-check` | `CF_UPDATE_CHECK` | `true` (startup check for a newer GitHub release) |
 | `--log-max-lines` | `CF_LOG_MAX_LINES` | `4000` (cached downloads) |
 | `--[no-]copy-to-clipboard` | | `true` |
 | `--fresh` | | `false` (use the local cache for instant startup) |
@@ -182,7 +182,7 @@ Under `~/.cf-explorer/` (or `~/.cf-explorer/<env>/` when `--env` is used):
 Every merged pull request publishes a new [GitHub release](https://github.com/garodriguezlp/cf-explorer/releases)
 (patch version bump). At startup cf-explorer asks GitHub for the latest release and, when it
 is newer, shows a notice in the header (repeated on exit) with the download link. The check
-sends no local data and fails silently; disable it with `--no-update-check`. Re-run
+sends no local data and fails silently; disable it with `--no-update-check` or `CF_UPDATE_CHECK=false`. Re-run
 `jbang --fresh cf-explorer@garodriguezlp/cf-explorer` or `jbang app install --force` to pick
 up the new version.
 

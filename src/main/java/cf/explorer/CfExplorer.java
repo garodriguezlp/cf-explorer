@@ -184,10 +184,10 @@ public class CfExplorer implements Callable<Integer> {
           + "Env: CF_LOG_MAX_LINES[_<ENV>]. Default: 4000.")
   String logMaxLines;
 
-  @Option(names = "--update-check", negatable = true, defaultValue = "true",
-      fallbackValue = "true",
+  @Option(names = "--update-check", negatable = true,
+      defaultValue = "${CF_UPDATE_CHECK:-true}", fallbackValue = "true",
       description = "Check GitHub at startup for a newer release (sends no local data). "
-          + "Default: true.")
+          + "Env: CF_UPDATE_CHECK[_<ENV>]. Default: true.")
   boolean updateCheck;
 
   @Option(names = "--debug", negatable = true,
@@ -338,9 +338,17 @@ public class CfExplorer implements Callable<Integer> {
     return Boolean.parseBoolean(resolved.trim().toLowerCase(Locale.ROOT));
   }
 
+  boolean updateCheckEnabled(Function<String, String> systemProperties,
+      Function<String, String> environment) {
+    ParseResult parseResult = spec != null && spec.commandLine() != null
+        ? spec.commandLine().getParseResult() : null;
+    return resolveFlag(parseResult, "--update-check", updateCheck, "CF_UPDATE_CHECK",
+        ExplorerConfig.envSuffix(env), systemProperties, environment);
+  }
+
   void showScreen(ExplorerConfig config) throws Exception {
     ExplorerScreen screen = new ExplorerScreen(config,
-        updateCheck ? new UpdateChecker(VERSION) : null);
+        updateCheckEnabled(System::getProperty, System::getenv) ? new UpdateChecker(VERSION) : null);
     screen.run();
     screen.quitNotices().forEach(System.out::println);
   }
