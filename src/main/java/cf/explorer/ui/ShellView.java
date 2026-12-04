@@ -60,7 +60,7 @@ public final class ShellView {
     }
     if (state.updateNotice() != null) {
       Span badge = Span.styled(" \u2605 " + state.updateNotice() + " \u2605 ",
-          Style.create().fg(Color.BLACK).bg(Color.LIGHT_GREEN).bold());
+          Style.create().fg(Color.BRIGHT_WHITE).bg(Color.indexed(22)).bold());
       Element notice = richText(Text.from(Line.from(badge)));
       layout.add(compact ? notice
           : panel(notice).rounded().borderColor(Color.LIGHT_GREEN).length(3));
