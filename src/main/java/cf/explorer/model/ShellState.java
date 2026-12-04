@@ -79,6 +79,7 @@ public final class ShellState {
   private String status = "";
   private StatusKind statusKind = StatusKind.INFO;
   private BackgroundNotice backgroundNotice;
+  private String updateNotice;
   private boolean quit;
   private boolean quitReady;
   private int pendingCleanup;
@@ -138,6 +139,7 @@ public final class ShellState {
   public String status() { return status; }
   public StatusKind statusKind() { return statusKind; }
   public BackgroundNotice backgroundNotice() { return backgroundNotice; }
+  public String updateNotice() { return updateNotice; }
   public Confirmation confirmation() { return confirmation; }
   public boolean debugMode() { return debugLogPath != null; }
   public String debugLogPath() { return debugLogPath; }
@@ -387,6 +389,12 @@ public final class ShellState {
     if (token != null && statusActivity == token && token.label().equals(status)) {
       showStatus("");
     }
+  }
+
+  /** Shows a persistent header notice and repeats it after the UI closes. */
+  public void showUpdateAvailable(String message) {
+    updateNotice = Objects.requireNonNull(message);
+    quitNotices.add(message);
   }
 
   public void showBackgroundNotice(BackgroundNotice notice) {

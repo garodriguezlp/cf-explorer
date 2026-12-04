@@ -71,12 +71,14 @@
 //SOURCES ui/TruststoreConvertPage.java
 //SOURCES ui/TruststorePathPage.java
 //SOURCES ui/TruststoreViewPage.java
+//SOURCES update/UpdateChecker.java
 
 package cf.explorer;
 
 import cf.explorer.config.EnvProcessor;
 import cf.explorer.config.ExplorerConfig;
 import cf.explorer.io.LogSetup;
+import cf.explorer.update.UpdateChecker;
 import java.util.Locale;
 import java.util.List;
 import java.util.Map;
@@ -179,6 +181,12 @@ public class CfExplorer implements Callable<Integer> {
       description = "Maximum lines retained in a cached log download (positive integer). "
           + "Env: CF_LOG_MAX_LINES[_<ENV>]. Default: 4000.")
   String logMaxLines;
+
+  @Option(names = "--update-check", negatable = true, defaultValue = "true",
+      fallbackValue = "true",
+      description = "Check GitHub at startup for a newer release (sends no local data). "
+          + "Default: true.")
+  boolean updateCheck;
 
   @Option(names = "--debug", negatable = true,
       defaultValue = "${CF_DEBUG:-false}", fallbackValue = "true",
@@ -329,7 +337,8 @@ public class CfExplorer implements Callable<Integer> {
   }
 
   void showScreen(ExplorerConfig config) throws Exception {
-    ExplorerScreen screen = new ExplorerScreen(config);
+    ExplorerScreen screen = new ExplorerScreen(config,
+        updateCheck ? new UpdateChecker(VERSION) : null);
     screen.run();
     screen.quitNotices().forEach(System.out::println);
   }

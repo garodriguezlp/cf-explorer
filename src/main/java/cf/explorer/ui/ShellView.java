@@ -58,6 +58,13 @@ public final class ShellView {
     } else {
       layout.add(text(" CF EXPLORER").fg(Color.LIGHT_CYAN).bold());
     }
+    if (state.updateNotice() != null) {
+      Span badge = Span.styled(" \u2605 " + state.updateNotice() + " \u2605 ",
+          Style.create().fg(Color.BLACK).bg(Color.LIGHT_GREEN).bold());
+      Element notice = richText(Text.from(Line.from(badge)));
+      layout.add(compact ? notice
+          : panel(notice).rounded().borderColor(Color.LIGHT_GREEN).length(3));
+    }
     Activity loading = state.loading();
     layout.add(loading != null ? LoadingView.page(loading) : state.activePage().render());
 
