@@ -127,13 +127,18 @@ final class ExplorerScreen extends ToolkitApp {
       return;
     }
     // Dedicated daemon thread so the lookup never competes with catalog loading for pool workers.
-    Thread thread = new Thread(() -> updateChecker.check().ifPresent(release ->
-        runner().runOnRenderThread(() -> {
+    Thread thread = new Thread(() -> {
+      try {
+        updateChecker.check().ifPresent(release -> runner().runOnRenderThread(() -> {
           if (!state.quitRequested()) {
             state.showUpdateAvailable("Update available: v" + release.version()
                 + " \u2014 download at " + release.url());
           }
-        })), "cf-update-check");
+        }));
+      } catch (Throwable ignored) {
+        // Best effort: nothing may reach stderr while the TUI runs.
+      }
+    }, "cf-update-check");
     thread.setDaemon(true);
     thread.start();
   }
