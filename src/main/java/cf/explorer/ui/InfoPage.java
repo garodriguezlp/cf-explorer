@@ -39,7 +39,7 @@ import org.slf4j.MDC;
 
 /**
  * Detailed view of one app. Catalog fields show immediately; instances, routes and the SSH-read
- * manifest load independently on the worker, and a failure in one never affects the others.
+ * pom.properties and manifest load independently on the worker, and a failure in one never affects the others.
  */
 public final class InfoPage implements ShellPage {
   private static final Logger LOG = LoggerFactory.getLogger(InfoPage.class);
@@ -70,7 +70,7 @@ public final class InfoPage implements ShellPage {
   private final Consumer<Runnable> dispatch;
   private final Section<List<InstanceInfo>> instances = new Section<>();
   private final Section<List<RouteInfo>> routes = new Section<>();
-  private final Section<AppInfoService.Manifest> manifest = new Section<>();
+  private final Section<AppInfoService.BuildFiles> files = new Section<>();
   private final Activity activity = Activity.start("Loading app info");
   private int scroll;
   private int pageSize = 10;
@@ -87,7 +87,7 @@ public final class InfoPage implements ShellPage {
   public void start() {
     load(instances, () -> service.instances(app));
     load(routes, () -> service.routes(app));
-    load(manifest, () -> service.manifest(app));
+    load(files, () -> service.buildFiles(app));
   }
 
   private <T> void load(Section<T> section, Loader<T> loader) {
@@ -128,7 +128,7 @@ public final class InfoPage implements ShellPage {
   @Override
   public Activity activity() {
     boolean pending = instances.phase == Phase.LOADING || routes.phase == Phase.LOADING
-        || manifest.phase == Phase.LOADING;
+        || files.phase == Phase.LOADING;
     return pending ? activity : null;
   }
 
@@ -188,21 +188,18 @@ public final class InfoPage implements ShellPage {
   List<Line> lines(int width) {
     List<Line> out = new ArrayList<>();
     out.add(heading("Application", null));
-    kv(out, "Name", app.name(), width);
-    kv(out, "State", app.state(), width);
+    String state = app.state() != null ? app.state() : "-";
     if (instances.phase == Phase.READY && AppStatus.needsInstanceStates(app)) {
-      kv(out, "Status", AppStatus.fromInstanceStates(
-          instances.value.stream().map(InstanceInfo::state).toList()).label(), width);
+      state += "  (" + AppStatus.fromInstanceStates(
+          instances.value.stream().map(InstanceInfo::state).toList()).label() + ")";
     }
-    kv(out, "Org", app.orgName(), width);
-    kv(out, "Org GUID", app.orgGuid(), width);
-    kv(out, "Space", app.spaceName(), width);
-    kv(out, "Space GUID", app.spaceGuid(), width);
+    kv(out, "App", app.name() + "   " + state, width);
+    kv(out, "Org", app.orgName() + "   " + app.orgGuid(), width);
+    kv(out, "Space", app.spaceName() + "   " + app.spaceGuid(), width);
     kv(out, "GUID", app.guid(), width);
-    kv(out, "Created", app.createdAt(), width);
-    kv(out, "Updated", app.updatedAt(), width);
+    kv(out, "Dates", "created " + date(app.createdAt()) + "   updated " + date(app.updatedAt()),
+        width);
 
-    out.add(blank());
     out.add(heading("Instances", instances));
     section(out, instances, "instances", width, value -> {
       if (value.isEmpty()) {
@@ -213,7 +210,6 @@ public final class InfoPage implements ShellPage {
       }
     });
 
-    out.add(blank());
     out.add(heading("Routes", routes));
     section(out, routes, "routes", width, value -> {
       if (value.isEmpty()) {
@@ -225,10 +221,13 @@ public final class InfoPage implements ShellPage {
       }
     });
 
-    out.add(blank());
-    out.add(heading("META-INF/MANIFEST.MF", manifest));
-    section(out, manifest, "manifest", width, value -> manifestLines(out, value, width));
+    out.add(heading("Build files", files));
+    section(out, files, "build files", width, value -> buildFileLines(out, value, width));
     return out;
+  }
+
+  private static String date(String value) {
+    return value != null && value.length() >= 10 ? value.substring(0, 10) : "-";
   }
 
   private <T> void section(List<Line> out, Section<T> section, String what, int width,
@@ -240,47 +239,47 @@ public final class InfoPage implements ShellPage {
     }
   }
 
-  private void manifestLines(List<Line> out, AppInfoService.Manifest value, int width) {
-    switch (value.status()) {
-      case FOUND -> {
-        out.add(plain("  Found at " + value.path(), width, GOOD));
-        out.add(note("  Reachable with basic shell tools (find, cat).", DIM));
-        if (value.attributes().isEmpty()) {
-          out.add(note("  The manifest has no attributes.", DIM));
-        }
-        int nameWidth = Math.min(30, value.attributes().stream()
-            .mapToInt(a -> a.name().length()).max().orElse(0));
-        for (AppInfoService.Attribute attribute : value.attributes()) {
-          String name = attribute.name().length() > nameWidth
-              ? attribute.name().substring(0, nameWidth) : attribute.name();
-          String shown = fit(attribute.value(), Math.max(10, width - nameWidth - 6));
-          out.add(Line.from(Span.styled(String.format("  %-" + nameWidth + "s  ", name), LABEL),
-              Span.styled(shown, VALUE)));
-        }
-        if (value.truncated()) {
-          out.add(note("  Output was truncated.", WARN));
-        }
-      }
-      case ARCHIVE_ONLY -> {
-        out.add(plain("  Not reachable: no META-INF/MANIFEST.MF file exists on disk.", width, WARN));
-        out.add(plain("  The app is packaged as " + String.join(", ", value.archives())
-            + "; its manifest is inside the archive and basic shell tools cannot read it.",
-            width, DIM));
-      }
-      case NOT_FOUND -> out.add(plain(
-          "  Not found: no META-INF/MANIFEST.MF under /home/vcap/app (searched 4 levels deep).",
-          width, DIM));
+  private void buildFileLines(List<Line> out, AppInfoService.BuildFiles value, int width) {
+    fileLines(out, "pom.properties", value.pomProperties(), width);
+    fileLines(out, "MANIFEST.MF", value.manifest(), width);
+    boolean missing = value.pomProperties() == null || value.manifest() == null;
+    if (missing && !value.archives().isEmpty()) {
+      out.add(plain("  The app is packaged as " + String.join(", ", value.archives())
+          + "; files inside an archive cannot be read with basic shell tools.", width, DIM));
     }
+  }
+
+  private void fileLines(List<Line> out, String name, AppInfoService.BuildFile file, int width) {
+    if (file == null) {
+      out.add(note("  " + name + ": not found", DIM));
+      return;
+    }
+    out.add(plain("  " + name + " found at " + file.path(), width, GOOD));
+    for (String line : file.content().stripTrailing().split("\n", -1)) {
+      for (String part : wrap(line, Math.max(10, width - 4))) {
+        out.add(Line.from(Span.styled("    " + part, VALUE)));
+      }
+    }
+    if (file.truncated()) {
+      out.add(note("    (output truncated)", WARN));
+    }
+  }
+
+  private static List<String> wrap(String line, int width) {
+    List<String> parts = new ArrayList<>();
+    if (line.isEmpty()) {
+      parts.add("");
+    }
+    for (int i = 0; i < line.length(); i += width) {
+      parts.add(line.substring(i, Math.min(line.length(), i + width)));
+    }
+    return parts;
   }
 
   private Line heading(String title, Section<?> section) {
     String suffix = section != null && section.phase == Phase.LOADING
         ? "  " + LoadingView.glyph(activity) : "";
     return Line.from(Span.styled(" " + title + suffix, HEADING));
-  }
-
-  private static Line blank() {
-    return Line.from(Span.raw(""));
   }
 
   private static Line note(String text, Style style) {
@@ -292,8 +291,8 @@ public final class InfoPage implements ShellPage {
   }
 
   private static void kv(List<Line> out, String label, String value, int width) {
-    out.add(Line.from(Span.styled(String.format("  %-11s ", label), LABEL),
-        Span.styled(fit(value != null && !value.isBlank() ? value : "-", width - 14), VALUE)));
+    out.add(Line.from(Span.styled(String.format("  %-6s ", label), LABEL),
+        Span.styled(fit(value != null && !value.isBlank() ? value : "-", width - 9), VALUE)));
   }
 
   private static String fit(String text, int width) {

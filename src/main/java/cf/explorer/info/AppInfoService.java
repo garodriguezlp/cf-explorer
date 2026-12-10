@@ -19,18 +19,21 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Loads the independent sections of the {@code /info} page: instances and routes over the CF API,
- * and the app's {@code META-INF/MANIFEST.MF} over SSH instance 0 using only {@code find},
- * {@code head} and {@code cat}.
+ * and the app's {@code pom.properties} and {@code META-INF/MANIFEST.MF} over SSH instance 0 using only
+ * {@code find}, {@code head} and {@code cat}.
  */
 public final class AppInfoService {
   private static final Logger LOG = LoggerFactory.getLogger(AppInfoService.class);
-  static final int MAX_MANIFEST_BYTES = 64 * 1024;
-  private static final int MAX_ATTRIBUTES = 60;
+  static final int MAX_FILE_BYTES = 64 * 1024;
   private static final int MAX_ARCHIVES = 5;
   private static final int MAX_VALUE_LENGTH = 400;
   private static final int MAX_REASON_LENGTH = 200;
 
   // Constant commands only: nothing from the user or the container is interpolated into a shell.
+  static final String FIND_POM_PROPERTIES =
+      "f=$(find /home/vcap/app -maxdepth 8 -type f -name pom.properties "
+          + "-path '*/META-INF/maven/*' ! -path '/home/vcap/app/.*' 2>/dev/null | head -n 1); "
+          + "if [ -n \"$f\" ]; then echo \"$f\"; cat \"$f\"; fi";
   static final String FIND_MANIFEST =
       "f=/home/vcap/app/META-INF/MANIFEST.MF; "
           + "[ -f \"$f\" ] || f=$(find /home/vcap/app -maxdepth 4 -type f "
@@ -64,20 +67,20 @@ public final class AppInfoService {
     }
   }
 
-  /** Where the manifest stands: readable, only inside an archive, or absent. */
-  public enum Status { FOUND, ARCHIVE_ONLY, NOT_FOUND }
-
-  public record Attribute(String name, String value) {}
+  /** A file found in the app container; {@code content} is raw apart from control characters. */
+  public record BuildFile(String path, String content, boolean truncated) {
+    public BuildFile {
+      Objects.requireNonNull(path);
+      Objects.requireNonNull(content);
+    }
+  }
 
   /**
-   * Outcome of the manifest search. {@code path} is set for {@link Status#FOUND}; {@code archives}
-   * lists JAR/WAR files seen at the top of the app directory.
+   * Best-effort search result: either file may be absent. {@code archives} lists JAR/WAR files seen
+   * at the top of the app directory, which explains why the files cannot be read when packed.
    */
-  public record Manifest(Status status, String path, List<Attribute> attributes,
-      List<String> archives, boolean truncated) {
-    public Manifest {
-      Objects.requireNonNull(status);
-      attributes = List.copyOf(attributes);
+  public record BuildFiles(BuildFile pomProperties, BuildFile manifest, List<String> archives) {
+    public BuildFiles {
       archives = List.copyOf(archives);
     }
   }
@@ -102,15 +105,19 @@ public final class AppInfoService {
     return api.fetchRoutes(app.guid());
   }
 
-  /** Searches the app container of instance 0 for the manifest over one SSH session. */
-  public Manifest manifest(ApplicationCatalog.App app) throws IOException, InterruptedException {
+  /**
+   * Searches the app container of instance 0 for {@code pom.properties} and {@code MANIFEST.MF}
+   * over one SSH session.
+   */
+  public BuildFiles buildFiles(ApplicationCatalog.App app)
+      throws IOException, InterruptedException {
     if (!"STARTED".equalsIgnoreCase(app.state())) {
       throw new SafeTruststoreException(
-          "App is not running (state: " + app.state() + "); the manifest is read over SSH.");
+          "App is not running (state: " + app.state() + "); build files are read over SSH.");
     }
     CloudFoundryCatalogClient.SshEnabled enabled = sshApi.fetchSshEnabled(app.guid());
     if (!enabled.enabled()) {
-      String reason = sanitize(enabled.reason(), MAX_REASON_LENGTH);
+      String reason = sanitizeLine(enabled.reason(), MAX_REASON_LENGTH);
       throw new SafeTruststoreException(
           reason.isEmpty() ? "SSH is disabled for this app." : "SSH is disabled: " + reason);
     }
@@ -120,71 +127,55 @@ public final class AppInfoService {
     Target target = new Target(sshInfo.host(), sshInfo.port(), "cf:" + processGuid + "/0", code,
         sshInfo.hostKeyFingerprint());
 
-    List<CommandOutput> outputs =
-        ssh.run(target, List.of(FIND_MANIFEST, FIND_ARCHIVES), MAX_MANIFEST_BYTES);
-    if (outputs.size() < 2) {
-      throw new SafeTruststoreException("SSH session did not complete the manifest search.");
+    List<CommandOutput> outputs = ssh.run(target,
+        List.of(FIND_POM_PROPERTIES, FIND_MANIFEST, FIND_ARCHIVES), MAX_FILE_BYTES);
+    if (outputs.size() < 3) {
+      throw new SafeTruststoreException("SSH session did not complete the file search.");
     }
-    CommandOutput found = outputs.get(0);
-    if (found.exitStatus() != 0) {
-      LOG.warn("Manifest search exited with status {} for app {}", found.exitStatus(), app.guid());
-      throw new SafeTruststoreException("Could not search the app container for the manifest.");
+    CommandOutput pom = outputs.get(0);
+    CommandOutput manifest = outputs.get(1);
+    if (pom.exitStatus() != 0 && manifest.exitStatus() != 0) {
+      LOG.warn("Build file search failed (pom={}, manifest={}) for app {}",
+          pom.exitStatus(), manifest.exitStatus(), app.guid());
+      throw new SafeTruststoreException("Could not search the app container for build files.");
     }
-    return interpret(found, outputs.get(1));
+    return interpret(pom, manifest, outputs.get(2));
   }
 
-  static Manifest interpret(CommandOutput found, CommandOutput archivesOut) {
-    String text = new String(found.stdout(), StandardCharsets.UTF_8).replace("\r\n", "\n");
-    if (!text.isBlank()) {
-      int newline = text.indexOf('\n');
-      String path = sanitize(newline < 0 ? text : text.substring(0, newline), MAX_VALUE_LENGTH);
-      String body = newline < 0 ? "" : text.substring(newline + 1);
-      return new Manifest(Status.FOUND, path, parseAttributes(body), List.of(),
-          found.stdoutTruncated());
-    }
-    List<String> archives = new ArrayList<>();
-    if (archivesOut.exitStatus() == 0) {
-      for (String line : new String(archivesOut.stdout(), StandardCharsets.UTF_8).split("\n")) {
-        String cleaned = sanitize(line, MAX_VALUE_LENGTH);
-        if (!cleaned.isEmpty() && archives.size() < MAX_ARCHIVES) {
-          archives.add(cleaned);
+  static BuildFiles interpret(CommandOutput pom, CommandOutput manifest, CommandOutput archives) {
+    List<String> archiveNames = new ArrayList<>();
+    if (archives.exitStatus() == 0) {
+      for (String line : new String(archives.stdout(), StandardCharsets.UTF_8).split("\n")) {
+        String cleaned = sanitizeLine(line, MAX_VALUE_LENGTH);
+        if (!cleaned.isEmpty() && archiveNames.size() < MAX_ARCHIVES) {
+          archiveNames.add(cleaned);
         }
       }
     }
-    return new Manifest(archives.isEmpty() ? Status.NOT_FOUND : Status.ARCHIVE_ONLY, null,
-        List.of(), archives, false);
+    return new BuildFiles(file(pom), file(manifest), archiveNames);
   }
 
-  /** Parses the main section of a manifest, joining continuation lines that start with a space. */
-  static List<Attribute> parseAttributes(String body) {
-    List<String> logical = new ArrayList<>();
-    for (String line : body.split("\n", -1)) {
-      if (line.isEmpty()) {
-        if (!logical.isEmpty()) {
-          break;
-        }
-        continue;
-      }
-      if (line.charAt(0) == ' ' && !logical.isEmpty()) {
-        int last = logical.size() - 1;
-        logical.set(last, logical.get(last) + line.substring(1));
-      } else {
-        logical.add(line);
-      }
+  /** The first output line is the path; everything after it is the file, kept as found. */
+  private static BuildFile file(CommandOutput output) {
+    if (output.exitStatus() != 0) {
+      return null;
     }
-    List<Attribute> attributes = new ArrayList<>();
-    for (String entry : logical) {
-      int colon = entry.indexOf(": ");
-      if (colon <= 0 || attributes.size() >= MAX_ATTRIBUTES) {
-        continue;
-      }
-      attributes.add(new Attribute(sanitize(entry.substring(0, colon), MAX_VALUE_LENGTH),
-          sanitize(entry.substring(colon + 2), MAX_VALUE_LENGTH)));
+    String text = new String(output.stdout(), StandardCharsets.UTF_8).replace("\r\n", "\n");
+    if (text.isBlank()) {
+      return null;
     }
-    return attributes;
+    int newline = text.indexOf('\n');
+    String path = sanitizeLine(newline < 0 ? text : text.substring(0, newline), MAX_VALUE_LENGTH);
+    String body = newline < 0 ? "" : text.substring(newline + 1);
+    return new BuildFile(path, stripControls(body), output.stdoutTruncated());
   }
 
-  private static String sanitize(String value, int maxLength) {
+  /** Keeps newlines, turns tabs into spaces, and drops other control characters (terminal safety). */
+  private static String stripControls(String text) {
+    return text.replace("\t", "    ").replaceAll("[\\p{Cntrl}&&[^\\n]]", "");
+  }
+
+  private static String sanitizeLine(String value, int maxLength) {
     if (value == null) {
       return "";
     }

@@ -70,6 +70,8 @@ class InfoPageTest {
       }
     };
     return new AppInfoService(api, sshApi, (t, cmds, max) -> List.of(
+        new CommandOutput(0, "/home/vcap/app/META-INF/maven/g/orders/pom.properties\nversion=1.2\n"
+            .getBytes(StandardCharsets.UTF_8), false, ""),
         new CommandOutput(0, "/home/vcap/app/META-INF/MANIFEST.MF\nStart-Class: Orders\n"
             .getBytes(StandardCharsets.UTF_8), false, ""),
         new CommandOutput(0, new byte[0], false, "")));
@@ -85,11 +87,17 @@ class InfoPageTest {
 
     String after = text(page.lines(100));
     assertNull(page.activity());
-    assertTrue(after.contains("Status      RUNNING"), after);
+    assertTrue(after.contains("orders   STARTED  (RUNNING)"), after);
+    assertTrue(after.contains("acme   o1"), after);
+    assertTrue(after.contains("created 2024-01-01   updated 2024-01-02"), after);
     assertTrue(after.contains("#0  RUNNING  up 1h 1m  cpu 25.0%  mem 512.0 MB / 1.0 GB"), after);
     assertTrue(after.contains("orders.example.test  (http1)"), after);
-    assertTrue(after.contains("Found at /home/vcap/app/META-INF/MANIFEST.MF"), after);
-    assertTrue(after.contains("Start-Class  Orders"), after);
+    int pom = after.indexOf("pom.properties found at "
+        + "/home/vcap/app/META-INF/maven/g/orders/pom.properties");
+    int manifest = after.indexOf("MANIFEST.MF found at /home/vcap/app/META-INF/MANIFEST.MF");
+    assertTrue(pom >= 0 && manifest > pom, after);
+    assertTrue(after.contains("    version=1.2"), after);
+    assertTrue(after.contains("    Start-Class: Orders"), after);
   }
 
   @Test
@@ -99,7 +107,7 @@ class InfoPageTest {
 
     String shown = text(page.lines(100));
     assertTrue(shown.contains("#0  RUNNING"), shown);
-    assertTrue(shown.contains("Found at"), shown);
+    assertTrue(shown.contains("MANIFEST.MF found at"), shown);
     assertTrue(shown.contains("Unexpected error (IOException)."), shown);
     assertTrue(!shown.contains("secret-body"), shown);
   }

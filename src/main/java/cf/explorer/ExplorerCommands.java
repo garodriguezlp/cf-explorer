@@ -418,7 +418,7 @@ public final class ExplorerCommands {
     if (infoService != null) {
       commands.add(new ShellCommand(
           "info",
-          "Show instances, routes and manifest of the selected app",
+          "Show instances, routes, pom.properties and manifest of the selected app",
           state -> state.selected(ApplicationCatalog.App.class) != null,
           state -> {
             ApplicationCatalog.App app = state.selected(ApplicationCatalog.App.class);
