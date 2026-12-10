@@ -88,6 +88,53 @@ class ShellViewTest {
   }
 
   @Test
+  void catalogShowsRuntimeStatusPerRowAsItArrives() {
+    var crashed = new ApplicationCatalog.App("one", "same", "STARTED", "s1", "production",
+        "o1", "team", "2024-01-01", "2024-02-01");
+    var healthy = new ApplicationCatalog.App("two", "same", "STARTED", "s2", "staging",
+        "o1", "team", "2024-01-01", "2024-02-01");
+    var stopped = new ApplicationCatalog.App("three", "other", "STOPPED", "s2", "staging",
+        "o1", "team", "2024-01-01", "2024-02-01");
+    Queue<Runnable> dispatch = new ArrayDeque<>();
+    var service = new cf.explorer.catalog.AppStatusService(
+        guid -> guid.equals("one") ? List.of("CRASHED") : List.of("RUNNING"));
+    ApplicationCatalogPage page = new ApplicationCatalogPage();
+    ShellState state = new ShellState(page, ShellCommands.create(), Runnable::run, Runnable::run);
+    page.trackStatus(service, dispatch::add, () -> !state.quitRequested());
+    page.loaded(new ApplicationCatalog(1, 2, List.of(crashed, healthy, stopped)));
+    String loading = render(state);
+    assertTrue(loading.contains("CHECKING"), loading);
+    assertTrue(loading.contains("STOPPED"), loading);
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    int applied = 0;
+    while (applied < 2 && System.nanoTime() < deadline) {
+      Runnable next = dispatch.poll();
+      if (next == null) {
+        Thread.onSpinWait();
+        continue;
+      }
+      next.run();
+      applied++;
+    }
+    assertEquals(2, applied);
+    Buffer buffer = renderBuffer(state, 140, 24);
+    String text = render(state);
+    assertTrue(text.contains("\u2716 CRASHED 0/1"), text);
+    assertTrue(text.contains("\u25cf RUNNING"), text);
+    assertTrue(text.contains("STARTED"), "requested state stays visible");
+    boolean redCrash = false;
+    for (int y = 0; y < buffer.height(); y++) {
+      for (int x = 0; x < buffer.width(); x++) {
+        if (buffer.get(x, y).symbol().equals("\u2716")
+            && buffer.get(x, y).style().fg().filter(Color.RED::equals).isPresent()) {
+          redCrash = true;
+        }
+      }
+    }
+    assertTrue(redCrash);
+  }
+
+  @Test
   void catalogLoadingAppliesResultsOnlyOnRenderThreadAndDiscardsStaleResults() {
     Queue<Runnable> worker = new ArrayDeque<>();
     Queue<Runnable> dispatch = new ArrayDeque<>();

@@ -515,6 +515,25 @@ public final class CloudFoundryCatalogClient {
   }
 
   /**
+   * Queries {@code GET /v3/apps/:guid/processes/web/stats} and returns each instance's state
+   * (RUNNING, STARTING, CRASHED, DOWN). The listing covers every desired instance, so no separate
+   * process call is needed to know how many instances are expected.
+   */
+  public List<String> fetchWebInstanceStates(String appGuid)
+      throws IOException, InterruptedException {
+    String encodedGuid = encodeRequiredGuid(appGuid, "App GUID");
+    JsonNode response = sendAuthorizedJson("GET",
+        "/v3/apps/" + encodedGuid + "/processes/web/stats", null, "Fetch app instance status");
+    JsonNode resources = response.get("resources");
+    if (resources == null || !resources.isArray()) {
+      throw new CloudFoundryException("Invalid instance status response.");
+    }
+    List<String> states = new ArrayList<>();
+    resources.forEach(item -> states.add(optional(item, "state")));
+    return states;
+  }
+
+  /**
    * Discovers the Log Cache service advertised by the Cloud Controller root ({@code GET /}).
    *
    * <p>The advertised link must be an absolute HTTP(S) URI with a host and without embedded user

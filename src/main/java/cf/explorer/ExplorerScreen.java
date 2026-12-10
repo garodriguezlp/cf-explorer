@@ -2,6 +2,7 @@ package cf.explorer;
 
 import cf.explorer.browser.BrowserLauncher;
 import cf.explorer.catalog.ApplicationCatalog;
+import cf.explorer.catalog.AppStatusService;
 import cf.explorer.catalog.CachedCatalogService;
 import cf.explorer.catalog.CatalogCacheStore;
 import cf.explorer.catalog.CatalogProgress;
@@ -40,6 +41,7 @@ final class ExplorerScreen extends ToolkitApp {
   static final Duration MINIMUM_WAIT = Duration.ofMillis(350);
   private final ExplorerConfig config;
   private final CachedCatalogService catalogService;
+  private final AppStatusService statusService;
   private final ApplicationCatalogPage catalog = new ApplicationCatalogPage(MINIMUM_WAIT);
   private final ScheduledThreadPoolExecutor logPolls = new ScheduledThreadPoolExecutor(1, task -> {
     Thread thread = new Thread(task, "cf-log-polls");
@@ -80,6 +82,7 @@ final class ExplorerScreen extends ToolkitApp {
         config.certsDir(),
         config.copyToClipboard(),
         clipboard);
+    this.statusService = new AppStatusService(client::fetchWebInstanceStates);
     Executor worker = ForkJoinPool.commonPool();
     logPolls.setRemoveOnCancelPolicy(true);
     Clock logsClock = Clock.systemDefaultZone();
@@ -114,6 +117,8 @@ final class ExplorerScreen extends ToolkitApp {
 
   @Override
   protected void onStart() {
+    catalog.trackStatus(statusService, action -> runner().runOnRenderThread(action),
+        () -> !state.quitRequested());
     catalog.startLoading(
         this::loadInitialCatalog,
         ForkJoinPool.commonPool(),
