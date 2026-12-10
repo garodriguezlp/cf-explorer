@@ -115,7 +115,7 @@ public class CfExplorer implements Callable<Integer> {
   private static final Logger LOG = LoggerFactory.getLogger(CfExplorer.class);
 
   /** Kept in sync with the Maven project version by {@code DependencyAlignmentTest}. */
-  static final String VERSION = "0.1.4";
+  static final String VERSION = "0.1.5";
 
   @Spec
   CommandSpec spec;
