@@ -10,6 +10,7 @@ import cf.explorer.catalog.CloudFoundryCatalogClient;
 import cf.explorer.config.ExplorerConfig;
 import cf.explorer.env.EnvEditorService;
 import cf.explorer.export.EnvExportService;
+import cf.explorer.info.AppInfoService;
 import cf.explorer.io.ClipboardSupport;
 import cf.explorer.keystore.KeystoreService;
 import cf.explorer.lifecycle.AppDeletionService;
@@ -82,6 +83,10 @@ final class ExplorerScreen extends ToolkitApp {
         config.certsDir(),
         config.copyToClipboard(),
         clipboard);
+    AppInfoService infoService = new AppInfoService(
+        AppInfoService.Api.fromClient(client),
+        TruststoreService.Api.fromClient(client),
+        new AppSshClient(config.skipSslValidation()));
     this.statusService = new AppStatusService(client::fetchWebInstanceStates);
     Executor worker = ForkJoinPool.commonPool();
     logPolls.setRemoveOnCancelPolicy(true);
@@ -102,6 +107,7 @@ final class ExplorerScreen extends ToolkitApp {
             envEditorService,
             deletionService,
             truststoreService,
+            infoService,
             guid -> LogCache.forApp(client, guid),
             logCaptureService,
             logsClock,
