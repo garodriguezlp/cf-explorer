@@ -10,6 +10,7 @@ import cf.explorer.catalog.ApplicationCatalog;
 import cf.explorer.env.EnvEditorService;
 import cf.explorer.export.EnvExportService;
 import cf.explorer.export.EnvKeyNormalizer;
+import cf.explorer.info.AppInfoService;
 import cf.explorer.keystore.KeystoreService;
 import cf.explorer.lifecycle.AppDeletionService;
 import cf.explorer.lifecycle.AppLifecycleService;
@@ -32,6 +33,7 @@ import cf.explorer.ui.EnvExportPage;
 import cf.explorer.ui.ErrorMessages;
 import cf.explorer.ui.ExportModePage;
 import cf.explorer.ui.ExportTruststorePage;
+import cf.explorer.ui.InfoPage;
 import cf.explorer.ui.KeystoreViewPage;
 import cf.explorer.ui.LoadingView;
 import cf.explorer.ui.TruststoreConvertPage;
@@ -242,6 +244,31 @@ public final class ExplorerCommands {
       String envProfile,
       Executor worker,
       Consumer<Runnable> dispatch) {
+    return create(catalogPage, refreshLoader, envExportService, cfWebUrl, browserLauncher,
+        keystoreService, lifecycleService, envEditorService, deletionService, truststoreService,
+        null, appLogs, logCaptureService, logsClock, clipboard, envProfile, worker, dispatch);
+  }
+
+  /** Registers all commands, including {@code /info} when {@code infoService} is provided. */
+  static List<ShellCommand> create(
+      ApplicationCatalogPage catalogPage,
+      ApplicationCatalogPage.ProgressLoader refreshLoader,
+      EnvExportService envExportService,
+      String cfWebUrl,
+      BrowserLauncher browserLauncher,
+      KeystoreService keystoreService,
+      AppLifecycleService lifecycleService,
+      EnvEditorService envEditorService,
+      AppDeletionService deletionService,
+      TruststoreService truststoreService,
+      AppInfoService infoService,
+      Function<String, LogCache> appLogs,
+      LogCaptureService logCaptureService,
+      Clock logsClock,
+      ClipboardSupport clipboard,
+      String envProfile,
+      Executor worker,
+      Consumer<Runnable> dispatch) {
     Objects.requireNonNull(catalogPage);
     Objects.requireNonNull(refreshLoader);
     Objects.requireNonNull(envExportService);
@@ -385,6 +412,22 @@ public final class ExplorerCommands {
               return;
             }
             beginTruststore(app, truststoreService, envProfile, state);
+          }));
+    }
+
+    if (infoService != null) {
+      commands.add(new ShellCommand(
+          "info",
+          "Show instances, routes and manifest of the selected app",
+          state -> state.selected(ApplicationCatalog.App.class) != null,
+          state -> {
+            ApplicationCatalog.App app = state.selected(ApplicationCatalog.App.class);
+            if (app == null) {
+              return;
+            }
+            InfoPage page = new InfoPage(app, infoService, worker, dispatch);
+            state.openPage(page);
+            page.start();
           }));
     }
 

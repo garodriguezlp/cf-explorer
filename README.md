@@ -109,6 +109,7 @@ Type to filter (name, state, runtime status such as `crashed`, org, space, dates
 | `/keystore` | `Ctrl+K` | Decode the base64 JKS, save it with a `.password` sidecar, list certificates |
 | `/truststore` | | Download the CA truststore over CF SSH, verify, inspect, optionally convert to JKS |
 | `/logs` | | Download Log Cache logs as plain text (`logs/apps/*.log`): bounded cached window (`5m` / `15m` / `30m` / `Full buffer`) or live tail |
+| `/info` | | Show catalog details, instances (state, uptime, CPU, memory, disk), routes, and `META-INF/MANIFEST.MF` read over CF SSH from instance 0 (`find`/`cat` only; reports when the file is only inside a JAR). Sections load independently; `Up`/`Down` scroll |
 | `/open` | `Ctrl+O` | Open in Apps Manager |
 | `/start` `/stop` `/restart` `/restage` | `Ctrl+U` `Ctrl+P` `Ctrl+T` `Ctrl+G` | Confirm, then run in the background |
 | `/delete` | | Two-step confirmation (default No, then type `yes`) |

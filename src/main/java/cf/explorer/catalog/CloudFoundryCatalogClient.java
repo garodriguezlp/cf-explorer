@@ -17,6 +17,7 @@ import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -123,6 +124,13 @@ public final class CloudFoundryCatalogClient {
 
   /** Response from {@code GET /v3/apps/:guid/ssh_enabled}. */
   public record SshEnabled(boolean enabled, String reason) {}
+
+  /** One web process instance from {@code /processes/web/stats}; unknown numbers are -1. */
+  public record InstanceInfo(int index, String state, long uptimeSeconds, double cpuFraction,
+      long memUsedBytes, long memQuotaBytes, long diskUsedBytes, long diskQuotaBytes) {}
+
+  /** One route mapped to an app, as the full URL and its protocol. */
+  public record RouteInfo(String url, String protocol) {}
 
   /**
    * Opaque handle to the Log Cache service advertised by the Cloud Controller root.
@@ -531,6 +539,47 @@ public final class CloudFoundryCatalogClient {
     List<String> states = new ArrayList<>();
     resources.forEach(item -> states.add(optional(item, "state")));
     return states;
+  }
+
+  /** Queries {@code GET /v3/apps/:guid/processes/web/stats} for per-instance runtime details. */
+  public List<InstanceInfo> fetchWebInstances(String appGuid)
+      throws IOException, InterruptedException {
+    String encodedGuid = encodeRequiredGuid(appGuid, "App GUID");
+    JsonNode response = sendAuthorizedJson("GET",
+        "/v3/apps/" + encodedGuid + "/processes/web/stats", null, "Fetch app instances");
+    JsonNode resources = response.get("resources");
+    if (resources == null || !resources.isArray()) {
+      throw new CloudFoundryException("Invalid instance status response.");
+    }
+    List<InstanceInfo> instances = new ArrayList<>();
+    for (JsonNode item : resources) {
+      JsonNode usage = item.path("usage");
+      instances.add(new InstanceInfo(
+          item.path("index").asInt(instances.size()),
+          optional(item, "state"),
+          item.path("uptime").asLong(-1),
+          usage.path("cpu").asDouble(-1),
+          usage.path("mem").asLong(-1),
+          item.path("mem_quota").asLong(-1),
+          usage.path("disk").asLong(-1),
+          item.path("disk_quota").asLong(-1)));
+    }
+    instances.sort(Comparator.comparingInt(InstanceInfo::index));
+    return instances;
+  }
+
+  /** Queries {@code GET /v3/apps/:guid/routes} and returns every mapped route. */
+  public List<RouteInfo> fetchRoutes(String appGuid) throws IOException, InterruptedException {
+    String encodedGuid = encodeRequiredGuid(appGuid, "App GUID");
+    List<RouteInfo> routes = new ArrayList<>();
+    for (JsonNode item : fetch("/v3/apps/" + encodedGuid + "/routes", accessToken(false),
+        (fetched, total) -> { })) {
+      String url = optionalNonBlank(item, "url");
+      if (url != null) {
+        routes.add(new RouteInfo(url, optional(item, "protocol")));
+      }
+    }
+    return routes;
   }
 
   /**

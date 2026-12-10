@@ -33,7 +33,7 @@ Maven is the development build. Keep both working from the same sources:
   (HTTP, files, clipboard, browser) goes through the worker executor, and results are
   applied through the render dispatcher. Use `ShellState.openAsyncPage` for page-producing
   work; stale results must be dropped when the user has navigated away or quit.
-- Domain packages (`catalog`, `env`, `export`, `keystore`, `lifecycle`, `browser`, `config`, `truststore`) must not depend on
+- Domain packages (`catalog`, `env`, `export`, `info`, `keystore`, `lifecycle`, `browser`, `config`, `truststore`) must not depend on
   `ui` or `model`.
 - Commands are registered in `ExplorerCommands`; availability predicates decide when they
   appear in suggestions. Command names are single lowercase words, and top-level/frequent

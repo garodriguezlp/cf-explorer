@@ -36,6 +36,7 @@
 //SOURCES export/EnvExportService.java
 //SOURCES export/EnvFileWriter.java
 //SOURCES export/EnvKeyNormalizer.java
+//SOURCES info/AppInfoService.java
 //SOURCES io/ClipboardSupport.java
 //SOURCES io/LogSetup.java
 //SOURCES io/PasswordFile.java
@@ -68,6 +69,7 @@
 //SOURCES ui/ErrorMessages.java
 //SOURCES ui/ExportModePage.java
 //SOURCES ui/ExportTruststorePage.java
+//SOURCES ui/InfoPage.java
 //SOURCES ui/KeystoreViewPage.java
 //SOURCES ui/JsonHighlighter.java
 //SOURCES ui/LoadingView.java

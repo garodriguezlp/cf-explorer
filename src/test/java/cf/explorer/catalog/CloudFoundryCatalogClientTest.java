@@ -452,6 +452,41 @@ class CloudFoundryCatalogClientTest {
     }
   }
 
+  @Test
+  void readsInstanceDetailsAndPagedRoutes() throws Exception {
+    WireMockServer server = new WireMockServer(wireMockConfig().dynamicPort());
+    server.start();
+    try {
+      server.stubFor(post(urlPathEqualTo("/oauth/token"))
+          .willReturn(okJson("{\"access_token\":\"test-token\"}")));
+      server.stubFor(get(urlPathEqualTo("/v3/apps/a1/processes/web/stats"))
+          .willReturn(okJson("{\"resources\":["
+              + "{\"index\":1,\"state\":\"STARTING\"},"
+              + "{\"index\":0,\"state\":\"RUNNING\",\"uptime\":90,\"mem_quota\":1024,"
+              + "\"disk_quota\":2048,\"usage\":{\"cpu\":0.5,\"mem\":512,\"disk\":100}}]}")));
+      server.stubFor(get(urlPathEqualTo("/v3/apps/a1/routes"))
+          .withQueryParam("page", equalTo("1"))
+          .willReturn(okJson(page("\"x\"", "{\"url\":\"a.example.test\",\"protocol\":\"http1\"}"))));
+      server.stubFor(get(urlPathEqualTo("/v3/apps/a1/routes"))
+          .withQueryParam("page", equalTo("2"))
+          .willReturn(okJson(page("null", "{\"url\":\"b.example.test/api\"}"))));
+      CloudFoundryCatalogClient client = client(server, "admin");
+
+      List<CloudFoundryCatalogClient.InstanceInfo> instances = client.fetchWebInstances("a1");
+      assertEquals(List.of(0, 1), instances.stream().map(i -> i.index()).toList());
+      assertEquals(new CloudFoundryCatalogClient.InstanceInfo(
+          0, "RUNNING", 90, 0.5, 512, 1024, 100, 2048), instances.get(0));
+      assertEquals(-1, instances.get(1).uptimeSeconds());
+
+      assertEquals(List.of(
+          new CloudFoundryCatalogClient.RouteInfo("a.example.test", "http1"),
+          new CloudFoundryCatalogClient.RouteInfo("b.example.test/api", null)),
+          client.fetchRoutes("a1"));
+    } finally {
+      server.stop();
+    }
+  }
+
   private static CloudFoundryCatalogClient client(WireMockServer server, String username) {
     return new CloudFoundryCatalogClient(server.baseUrl(), server.baseUrl(), username, "admin");
   }
