@@ -100,7 +100,7 @@ Zero configuration needed — defaults (`http://localhost:9090`, `admin` / `admi
 
 ## Features
 
-Type to filter, `/` for commands, `Tab` to complete, `Esc` to go back, `Ctrl+C` to quit.
+Type to filter (name, state, runtime status such as `crashed`, org, space, dates), `/` for commands, `Tab` to complete, `Esc` to go back, `Ctrl+C` to quit.
 
 | Command | Key | What it does |
 |---|---|---|

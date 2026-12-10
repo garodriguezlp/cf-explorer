@@ -464,7 +464,7 @@ public final class ApplicationCatalogPage implements ShellPage {
   }
 
   private Element renderCatalog(int width) {
-    List<ApplicationCatalog.App> visible = catalog.filter(filter);
+    List<ApplicationCatalog.App> visible = catalog.filter(filter, this::statusSearchText);
     String title = " Apps  " + visible.size() + "/" + catalog.apps().size()
         + "  Orgs " + catalog.organizations() + "  Spaces " + catalog.spaces()
         + titleBadges() + " ";
@@ -548,7 +548,7 @@ public final class ApplicationCatalogPage implements ShellPage {
       filter = "";
       cursor = 0;
     } else if (event.isKey(KeyCode.UP) || event.isKey(KeyCode.DOWN)) {
-      List<ApplicationCatalog.App> visible = catalog.filter(filter);
+      List<ApplicationCatalog.App> visible = catalog.filter(filter, this::statusSearchText);
       if (!visible.isEmpty()) {
         int index = 0;
         for (int i = 0; i < visible.size(); i++) {
@@ -588,7 +588,7 @@ public final class ApplicationCatalogPage implements ShellPage {
   }
 
   private void reconcile() {
-    List<ApplicationCatalog.App> visible = catalog.filter(filter);
+    List<ApplicationCatalog.App> visible = catalog.filter(filter, this::statusSearchText);
     if (visible.stream().noneMatch(app -> app.guid().equals(selectedGuid))) {
       selectedGuid = visible.isEmpty() ? null : visible.get(0).guid();
     }
@@ -651,6 +651,12 @@ public final class ApplicationCatalogPage implements ShellPage {
     AppStatus status = statusOf(app);
     Style style = status == null ? Style.create().fg(Color.GRAY).dim() : statusStyle(status);
     return Span.styled("  " + paddedState(statusText(app), width), style);
+  }
+
+  /** Status label for filtering; empty while a status is still loading. */
+  private String statusSearchText(ApplicationCatalog.App app) {
+    AppStatus status = statusService == null ? null : statusOf(app);
+    return status == null ? "" : status.label();
   }
 
   private static String statusGlyph(AppStatus status) {

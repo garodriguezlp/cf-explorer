@@ -132,6 +132,11 @@ class ShellViewTest {
       }
     }
     assertTrue(redCrash);
+    for (char c : "crashed".toCharArray()) {
+      ShellView.handleKey(KeyEvent.ofChar(c), state, () -> {});
+    }
+    assertTrue(render(state).contains("Apps  1/3"), render(state));
+    assertEquals(crashed, state.selected(ApplicationCatalog.App.class));
   }
 
   @Test
