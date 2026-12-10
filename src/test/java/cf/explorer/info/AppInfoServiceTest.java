@@ -145,4 +145,20 @@ class AppInfoServiceTest {
     assertThrows(SafeTruststoreException.class,
         () -> service(true, out(2, ""), out(2, ""), out(0, "")).buildFiles(APP));
   }
+
+  @Test
+  void parsesPropertiesWithCoordinatesFirstAndManifestWithContinuations() {
+    assertEquals(List.of(
+        new AppInfoService.Attribute("groupId", "com.acme"),
+        new AppInfoService.Attribute("artifactId", "orders"),
+        new AppInfoService.Attribute("version", "1.2"),
+        new AppInfoService.Attribute("built", "10:20")),
+        AppInfoService.parseProperties(
+            "#Generated\nbuilt=10\\:20\nversion=1.2\n\ngroupId = com.acme\nartifactId=orders\n"));
+    assertEquals(List.of(
+        new AppInfoService.Attribute("Manifest-Version", "1.0"),
+        new AppInfoService.Attribute("Start-Class", "com.acme.Orders")),
+        AppInfoService.parseManifest(
+            "Manifest-Version: 1.0\nStart-Class: com.acme.Or\n ders\n\nName: x\nA: b\n"));
+  }
 }

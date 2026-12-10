@@ -92,12 +92,11 @@ class InfoPageTest {
     assertTrue(after.contains("created 2024-01-01   updated 2024-01-02"), after);
     assertTrue(after.contains("#0  RUNNING  up 1h 1m  cpu 25.0%  mem 512.0 MB / 1.0 GB"), after);
     assertTrue(after.contains("orders.example.test  (http1)"), after);
-    int pom = after.indexOf("pom.properties found at "
-        + "/home/vcap/app/META-INF/maven/g/orders/pom.properties");
-    int manifest = after.indexOf("MANIFEST.MF found at /home/vcap/app/META-INF/MANIFEST.MF");
+    int pom = after.indexOf("pom.properties  /home/vcap/app/META-INF/maven/g/orders/pom.properties");
+    int manifest = after.indexOf("MANIFEST.MF  /home/vcap/app/META-INF/MANIFEST.MF");
     assertTrue(pom >= 0 && manifest > pom, after);
-    assertTrue(after.contains("    version=1.2"), after);
-    assertTrue(after.contains("    Start-Class: Orders"), after);
+    assertTrue(after.contains("    version  1.2"), after);
+    assertTrue(after.contains("    Start-Class  Orders"), after);
   }
 
   @Test
@@ -107,7 +106,7 @@ class InfoPageTest {
 
     String shown = text(page.lines(100));
     assertTrue(shown.contains("#0  RUNNING"), shown);
-    assertTrue(shown.contains("MANIFEST.MF found at"), shown);
+    assertTrue(shown.contains("MANIFEST.MF  /home/vcap"), shown);
     assertTrue(shown.contains("Unexpected error (IOException)."), shown);
     assertTrue(!shown.contains("secret-body"), shown);
   }

@@ -240,8 +240,8 @@ public final class InfoPage implements ShellPage {
   }
 
   private void buildFileLines(List<Line> out, AppInfoService.BuildFiles value, int width) {
-    fileLines(out, "pom.properties", value.pomProperties(), width);
-    fileLines(out, "MANIFEST.MF", value.manifest(), width);
+    fileLines(out, "pom.properties", value.pomProperties(), false, width);
+    fileLines(out, "MANIFEST.MF", value.manifest(), true, width);
     boolean missing = value.pomProperties() == null || value.manifest() == null;
     if (missing && !value.archives().isEmpty()) {
       out.add(plain("  The app is packaged as " + String.join(", ", value.archives())
@@ -249,19 +249,37 @@ public final class InfoPage implements ShellPage {
     }
   }
 
-  private void fileLines(List<Line> out, String name, AppInfoService.BuildFile file, int width) {
+  private void fileLines(List<Line> out, String name, AppInfoService.BuildFile file,
+      boolean manifest, int width) {
     if (file == null) {
       out.add(note("  " + name + ": not found", DIM));
       return;
     }
-    out.add(plain("  " + name + " found at " + file.path(), width, GOOD));
-    for (String line : file.content().stripTrailing().split("\n", -1)) {
-      for (String part : wrap(line, Math.max(10, width - 4))) {
-        out.add(Line.from(Span.styled("    " + part, VALUE)));
-      }
+    out.add(Line.from(Span.styled("  " + name, GOOD),
+        Span.styled("  " + fit(file.path(), Math.max(10, width - name.length() - 4)), DIM)));
+    List<AppInfoService.Attribute> entries = manifest
+        ? AppInfoService.parseManifest(file.content())
+        : AppInfoService.parseProperties(file.content());
+    if (entries.isEmpty()) {
+      rawLines(out, file.content(), width);
+    }
+    int nameWidth = Math.min(32, entries.stream().mapToInt(e -> e.name().length()).max().orElse(0));
+    for (AppInfoService.Attribute entry : entries) {
+      String key = fit(entry.name(), nameWidth);
+      String value = fit(entry.value(), Math.max(10, width - nameWidth - 6));
+      out.add(Line.from(Span.styled(String.format("    %-" + nameWidth + "s  ", key), LABEL),
+          Span.styled(value, VALUE)));
     }
     if (file.truncated()) {
       out.add(note("    (output truncated)", WARN));
+    }
+  }
+
+  private static void rawLines(List<Line> out, String content, int width) {
+    for (String line : content.stripTrailing().split("\n", -1)) {
+      for (String part : wrap(line, Math.max(10, width - 4))) {
+        out.add(Line.from(Span.styled("    " + part, VALUE)));
+      }
     }
   }
 

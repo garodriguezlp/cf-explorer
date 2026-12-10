@@ -67,6 +67,8 @@ public final class AppInfoService {
     }
   }
 
+  public record Attribute(String name, String value) {}
+
   /** A file found in the app container; {@code content} is raw apart from control characters. */
   public record BuildFile(String path, String content, boolean truncated) {
     public BuildFile {
@@ -168,6 +170,63 @@ public final class AppInfoService {
     String path = sanitizeLine(newline < 0 ? text : text.substring(0, newline), MAX_VALUE_LENGTH);
     String body = newline < 0 ? "" : text.substring(newline + 1);
     return new BuildFile(path, stripControls(body), output.stdoutTruncated());
+  }
+
+  /**
+   * Parses {@code pom.properties} as {@code key=value} rows, skipping comments. The Maven
+   * coordinates {@code groupId}, {@code artifactId} and {@code version} come first.
+   */
+  public static List<Attribute> parseProperties(String content) {
+    List<Attribute> entries = new ArrayList<>();
+    for (String line : content.split("\n")) {
+      String trimmed = line.strip();
+      if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("!")) {
+        continue;
+      }
+      int split = trimmed.indexOf('=');
+      if (split <= 0) {
+        continue;
+      }
+      entries.add(new Attribute(trimmed.substring(0, split).strip(),
+          unescape(trimmed.substring(split + 1).strip())));
+    }
+    List<Attribute> ordered = new ArrayList<>();
+    for (String key : List.of("groupId", "artifactId", "version")) {
+      entries.stream().filter(e -> e.name().equals(key)).findFirst().ifPresent(ordered::add);
+    }
+    entries.stream().filter(e -> !ordered.contains(e)).forEach(ordered::add);
+    return ordered;
+  }
+
+  /** Parses the main section of a manifest, joining continuation lines that start with a space. */
+  public static List<Attribute> parseManifest(String content) {
+    List<String> logical = new ArrayList<>();
+    for (String line : content.split("\n", -1)) {
+      if (line.isEmpty()) {
+        if (!logical.isEmpty()) {
+          break;
+        }
+        continue;
+      }
+      if (line.charAt(0) == ' ' && !logical.isEmpty()) {
+        int last = logical.size() - 1;
+        logical.set(last, logical.get(last) + line.substring(1));
+      } else {
+        logical.add(line);
+      }
+    }
+    List<Attribute> attributes = new ArrayList<>();
+    for (String entry : logical) {
+      int colon = entry.indexOf(": ");
+      if (colon > 0) {
+        attributes.add(new Attribute(entry.substring(0, colon), entry.substring(colon + 2)));
+      }
+    }
+    return attributes;
+  }
+
+  private static String unescape(String value) {
+    return value.replaceAll("\\\\(.)", "$1");
   }
 
   /** Keeps newlines, turns tabs into spaces, and drops other control characters (terminal safety). */
