@@ -429,6 +429,29 @@ class CloudFoundryCatalogClientTest {
     }
   }
 
+  @Test
+  void readsWebInstanceStatesAndRejectsForbiddenStats() throws Exception {
+    WireMockServer server = new WireMockServer(wireMockConfig().dynamicPort());
+    server.start();
+    try {
+      server.stubFor(post(urlPathEqualTo("/oauth/token"))
+          .willReturn(okJson("{\"access_token\":\"test-token\"}")));
+      server.stubFor(get(urlPathEqualTo("/v3/apps/a1/processes/web/stats"))
+          .withHeader("Authorization", equalTo("Bearer test-token"))
+          .willReturn(okJson("{\"resources\":[{\"index\":0,\"state\":\"RUNNING\"},"
+              + "{\"index\":1,\"state\":\"CRASHED\"}]}")));
+      server.stubFor(get(urlPathEqualTo("/v3/apps/a2/processes/web/stats"))
+          .willReturn(aResponse().withStatus(403).withBody("secret-body")));
+      CloudFoundryCatalogClient client = client(server, "admin");
+      assertEquals(List.of("RUNNING", "CRASHED"), client.fetchWebInstanceStates("a1"));
+      IOException forbidden = assertThrows(IOException.class,
+          () -> client.fetchWebInstanceStates("a2"));
+      assertFalse(forbidden.getMessage().contains("secret-body"));
+    } finally {
+      server.stop();
+    }
+  }
+
   private static CloudFoundryCatalogClient client(WireMockServer server, String username) {
     return new CloudFoundryCatalogClient(server.baseUrl(), server.baseUrl(), username, "admin");
   }

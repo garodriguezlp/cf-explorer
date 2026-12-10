@@ -7,6 +7,8 @@ import static dev.tamboui.toolkit.Toolkit.panel;
 import static dev.tamboui.toolkit.Toolkit.richText;
 import static dev.tamboui.toolkit.Toolkit.text;
 
+import cf.explorer.catalog.AppStatus;
+import cf.explorer.catalog.AppStatusService;
 import cf.explorer.catalog.ApplicationCatalog;
 import cf.explorer.catalog.CatalogProgress;
 import cf.explorer.model.Activity;
@@ -32,6 +34,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -89,6 +92,11 @@ public final class ApplicationCatalogPage implements ShellPage {
   private String filter = "";
   private int cursor;
   private String selectedGuid;
+  private AppStatusService statusService;
+  private Consumer<Runnable> statusDispatch;
+  private BooleanSupplier statusActive;
+  private final Map<String, AppStatus> statuses = new HashMap<>();
+  private volatile long statusGeneration;
 
   /** Loads a catalog while reporting progress; runs on the worker. */
   @FunctionalInterface
@@ -107,6 +115,39 @@ public final class ApplicationCatalogPage implements ShellPage {
 
   public Duration minimumWait() {
     return minimumWait;
+  }
+
+  /**
+   * Shows a runtime status column. Statuses of STARTED apps are fetched in the background after
+   * every catalog load and applied row by row on the render thread; until a status arrives the
+   * row shows a placeholder.
+   */
+  public void trackStatus(AppStatusService service, Consumer<Runnable> dispatch,
+      BooleanSupplier active) {
+    statusService = Objects.requireNonNull(service);
+    statusDispatch = Objects.requireNonNull(dispatch);
+    statusActive = Objects.requireNonNull(active);
+  }
+
+  private void trackStatuses(List<ApplicationCatalog.App> apps, boolean fresh, long generation) {
+    if (statusService == null) {
+      return;
+    }
+    List<ApplicationCatalog.App> started = apps.stream().filter(AppStatus::needsInstanceStates)
+        .toList();
+    statusService.track(started, fresh,
+        () -> statusActive.getAsBoolean() && generation == statusGeneration,
+        (guid, status) -> {
+          try {
+            statusDispatch.accept(() -> {
+              if (statusActive.getAsBoolean() && generation == statusGeneration) {
+                statuses.put(guid, status);
+              }
+            });
+          } catch (RuntimeException ex) {
+            logFailure("Render dispatch", ex);
+          }
+        });
   }
 
   public boolean isOperationInFlight(String appGuid) {
@@ -146,6 +187,7 @@ public final class ApplicationCatalogPage implements ShellPage {
     }
     if (updatedApp != null && catalog != null) {
       catalog = catalog.withUpdatedApp(updatedApp);
+      refreshStatus(updatedApp);
       reconcile();
     }
   }
@@ -155,7 +197,16 @@ public final class ApplicationCatalogPage implements ShellPage {
     Objects.requireNonNull(updatedApp);
     if (catalog != null) {
       catalog = catalog.withUpdatedApp(updatedApp);
+      refreshStatus(updatedApp);
       reconcile();
+    }
+  }
+
+  private void refreshStatus(ApplicationCatalog.App app) {
+    statuses.remove(app.guid());
+    if (statusService != null) {
+      statusService.invalidate(app.guid());
+      trackStatuses(List.of(app), true, statusGeneration);
     }
   }
 
@@ -165,6 +216,7 @@ public final class ApplicationCatalogPage implements ShellPage {
     inFlight.remove(appGuid);
     if (catalog != null) {
       catalog = catalog.withoutApp(appGuid);
+      statuses.remove(appGuid);
       reconcile();
     }
   }
@@ -241,7 +293,7 @@ public final class ApplicationCatalogPage implements ShellPage {
                     refreshing = false;
                     activity = null;
                     if (error == null) {
-                      loaded(result);
+                      loaded(result, keepPrevious);
                       if (keepPrevious) {
                         statusConsumer.accept("Catalog refreshed.");
                       }
@@ -277,8 +329,17 @@ public final class ApplicationCatalogPage implements ShellPage {
   }
 
   public void loaded(ApplicationCatalog catalog) {
+    loaded(catalog, false);
+  }
+
+  /** A refresh bypasses the status cache so the snapshot is current. */
+  private void loaded(ApplicationCatalog catalog, boolean fresh) {
     this.catalog = Objects.requireNonNull(catalog);
     failed = false;
+    Set<String> guids = catalog.apps().stream().map(ApplicationCatalog.App::guid)
+        .collect(Collectors.toSet());
+    statuses.keySet().retainAll(guids);
+    trackStatuses(catalog.apps(), fresh, ++statusGeneration);
     reconcile();
   }
 
@@ -403,7 +464,7 @@ public final class ApplicationCatalogPage implements ShellPage {
   }
 
   private Element renderCatalog(int width) {
-    List<ApplicationCatalog.App> visible = catalog.filter(filter);
+    List<ApplicationCatalog.App> visible = catalog.filter(filter, this::statusSearchText);
     String title = " Apps  " + visible.size() + "/" + catalog.apps().size()
         + "  Orgs " + catalog.organizations() + "  Spaces " + catalog.spaces()
         + titleBadges() + " ";
@@ -426,10 +487,12 @@ public final class ApplicationCatalogPage implements ShellPage {
     Pattern matches = matchPattern(filter);
     int stateWidth = Math.max(8, visible.stream().map(this::stateLabel)
         .mapToInt(value -> value.codePointCount(0, value.length())).max().orElse(8));
-    int widestMetadata = visible.stream().map(app -> metadata(app, filter, stateWidth))
+    int statusWidth = statusService == null ? 0 : visible.stream().map(this::statusText)
+        .mapToInt(value -> value.codePointCount(0, value.length())).max().orElse(0);
+    int widestMetadata = visible.stream().map(app -> metadata(app, filter, stateWidth, statusWidth))
         .mapToInt(value -> value.codePointCount(0, value.length())).max().orElse(0);
     int nameWidth = Math.max(8, Math.min(45, width - widestMetadata - 4));
-    return list().data(visible, app -> richText(renderRow(app, matches, nameWidth, stateWidth)))
+    return list().data(visible, app -> richText(renderRow(app, matches, nameWidth, stateWidth, statusWidth)))
         .title(title).rounded().borderColor(Color.CYAN).highlightSymbol("> ")
         .highlightStyle(Style.create().bg(Color.indexed(236)).bold())
         .selected(selected).autoScroll().focusable(false).fill();
@@ -485,7 +548,7 @@ public final class ApplicationCatalogPage implements ShellPage {
       filter = "";
       cursor = 0;
     } else if (event.isKey(KeyCode.UP) || event.isKey(KeyCode.DOWN)) {
-      List<ApplicationCatalog.App> visible = catalog.filter(filter);
+      List<ApplicationCatalog.App> visible = catalog.filter(filter, this::statusSearchText);
       if (!visible.isEmpty()) {
         int index = 0;
         for (int i = 0; i < visible.size(); i++) {
@@ -525,16 +588,16 @@ public final class ApplicationCatalogPage implements ShellPage {
   }
 
   private void reconcile() {
-    List<ApplicationCatalog.App> visible = catalog.filter(filter);
+    List<ApplicationCatalog.App> visible = catalog.filter(filter, this::statusSearchText);
     if (visible.stream().noneMatch(app -> app.guid().equals(selectedGuid))) {
       selectedGuid = visible.isEmpty() ? null : visible.get(0).guid();
     }
   }
 
   private Text renderRow(ApplicationCatalog.App app, Pattern matches, int nameWidth,
-      int stateWidth) {
+      int stateWidth, int statusWidth) {
     InFlightOperation op = inFlight.get(app.guid());
-    if (op == null) {
+    if (op == null && statusWidth == 0) {
       return highlight(row(app, matches, nameWidth, stateWidth), matches);
     }
     String name = displayName(app.name(), matches, nameWidth);
@@ -543,10 +606,17 @@ public final class ApplicationCatalogPage implements ShellPage {
     String badge = paddedState(stateLabel(app), stateWidth);
     String suffix = "  c: " + date(app.createdAt()) + " \u203a u: " + date(app.updatedAt())
         + "  " + app.orgName() + " \u203a " + app.spaceName();
-    Color badgeColor = op.badgeLabel().startsWith("DELET") ? Color.LIGHT_RED
-        : op.badgeLabel().startsWith("STOP") ? Color.LIGHT_YELLOW : Color.LIGHT_CYAN;
     List<Span> spans = new ArrayList<>(highlightSpans(prefix, matches));
-    spans.add(Span.styled(badge, Style.create().fg(badgeColor).bold()));
+    if (op == null) {
+      spans.addAll(highlightSpans(badge, matches));
+    } else {
+      Color badgeColor = op.badgeLabel().startsWith("DELET") ? Color.LIGHT_RED
+          : op.badgeLabel().startsWith("STOP") ? Color.LIGHT_YELLOW : Color.LIGHT_CYAN;
+      spans.add(Span.styled(badge, Style.create().fg(badgeColor).bold()));
+    }
+    if (statusWidth > 0) {
+      spans.add(op == null ? statusSpan(app, statusWidth) : Span.raw(" ".repeat(statusWidth + 2)));
+    }
     spans.addAll(highlightSpans(suffix, matches));
     return Text.from(Line.from(spans));
   }
@@ -554,14 +624,61 @@ public final class ApplicationCatalogPage implements ShellPage {
   private String row(ApplicationCatalog.App app, Pattern matches, int nameWidth, int stateWidth) {
     String name = displayName(app.name(), matches, nameWidth);
     int padding = Math.max(0, nameWidth - name.codePointCount(0, name.length()));
-    return name + " ".repeat(padding) + metadata(app, filter, stateWidth);
+    return name + " ".repeat(padding) + metadata(app, filter, stateWidth, 0);
   }
 
-  private String metadata(ApplicationCatalog.App app, String filter, int stateWidth) {
+  private String metadata(ApplicationCatalog.App app, String filter, int stateWidth,
+      int statusWidth) {
     String identifiers = matchingIdentifiers(app, filter);
     return "  " + identifiers + paddedState(stateLabel(app), stateWidth)
+        + (statusWidth > 0 ? " ".repeat(statusWidth + 2) : "")
         + "  c: " + date(app.createdAt()) + " \u203a u: " + date(app.updatedAt())
         + "  " + app.orgName() + " \u203a " + app.spaceName();
+  }
+
+  /** Runtime status of an app; null while a STARTED app's status is still being fetched. */
+  private AppStatus statusOf(ApplicationCatalog.App app) {
+    return AppStatus.needsInstanceStates(app) ? statuses.get(app.guid()) : AppStatus.STOPPED;
+  }
+
+  /** Glyph plus label, so status never depends on color alone. */
+  private String statusText(ApplicationCatalog.App app) {
+    AppStatus status = statusOf(app);
+    return status == null ? "\u2026 CHECKING" : statusGlyph(status) + " " + status.label();
+  }
+
+  private Span statusSpan(ApplicationCatalog.App app, int width) {
+    AppStatus status = statusOf(app);
+    Style style = status == null ? Style.create().fg(Color.GRAY).dim() : statusStyle(status);
+    return Span.styled("  " + paddedState(statusText(app), width), style);
+  }
+
+  /** Status label for filtering; empty while a status is still loading. */
+  private String statusSearchText(ApplicationCatalog.App app) {
+    AppStatus status = statusService == null ? null : statusOf(app);
+    return status == null ? "" : status.label();
+  }
+
+  private static String statusGlyph(AppStatus status) {
+    return switch (status.kind()) {
+      case STOPPED -> "\u25a0";
+      case RUNNING -> "\u25cf";
+      case STARTING -> "\u25d0";
+      case DEGRADED -> "\u25b2";
+      case CRASHED -> "\u2716";
+      case UNKNOWN -> "?";
+    };
+  }
+
+  /** ANSI base colors follow the terminal theme, so they stay legible on light and dark. */
+  private static Style statusStyle(AppStatus status) {
+    return switch (status.kind()) {
+      case STOPPED -> Style.create().fg(Color.GRAY);
+      case RUNNING -> Style.create().fg(Color.GREEN);
+      case STARTING, DEGRADED -> Style.create().fg(Color.YELLOW);
+      case CRASHED -> Style.create().fg(Color.RED).bold();
+      case UNKNOWN -> Style.create().fg(Color.GRAY).dim();
+    };
   }
 
   private String stateLabel(ApplicationCatalog.App app) {

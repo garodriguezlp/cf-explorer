@@ -100,7 +100,7 @@ Zero configuration needed — defaults (`http://localhost:9090`, `admin` / `admi
 
 ## Features
 
-Type to filter, `/` for commands, `Tab` to complete, `Esc` to go back, `Ctrl+C` to quit.
+Type to filter (name, state, runtime status such as `crashed`, org, space, dates), `/` for commands, `Tab` to complete, `Esc` to go back, `Ctrl+C` to quit.
 
 | Command | Key | What it does |
 |---|---|---|
@@ -114,6 +114,8 @@ Type to filter, `/` for commands, `Tab` to complete, `Esc` to go back, `Ctrl+C` 
 | `/delete` | | Two-step confirmation (default No, then type `yes`) |
 | `/refresh` | `Ctrl+R` | Reload from CF; keeps filter and selection |
 | `/back` `/quit` | `Ctrl+B` `Ctrl+X` | Navigate / exit |
+
+**Runtime status:** the catalog shows the requested state (`STARTED`/`STOPPED`) and, next to it, a runtime status with an icon and label: `■ STOPPED` (gray), `● RUNNING` (green), `◐ STARTING 1/3` and `▲ DEGRADED 1/3` (yellow), `✖ CRASHED 0/1` (red), and `? UNKNOWN` (dim gray; fetch failed, no permission, or no instance data). Rows show `… CHECKING` until the status arrives. For each `STARTED` app it calls `GET /v3/apps/{guid}/processes/web/stats` (CF has no batch stats endpoint), six calls at a time, caching results for 60 seconds; `/refresh` bypasses the cache. Status is a point-in-time snapshot, not a live view.
 
 **App logs (`/logs`):** writes plain-text `.log` files (local timestamp, `[source] OUT/ERR`, and message/stack traces without JSON envelopes) to `logs/apps/` and copies the file path to the clipboard. Choosing **Download cached logs** lets you pick **Last 5 minutes** (default), **Last 15 minutes**, **Last 30 minutes**, or **Full buffer** (with a size warning), reading the selected UTC window and retaining the last 4,000 lines by default. Change the limit with `--log-max-lines 8000` or `CF_LOG_MAX_LINES=8000` (positive integers only). The limit applies to cached downloads, including Full buffer, not live tail; it caps the final file, not the amount fetched or temporary disk usage. A warning appears when the buffer starts later than the requested window based on available metadata or logs. For older history beyond the buffer, use Splunk or the CF web app (`/open`).
 

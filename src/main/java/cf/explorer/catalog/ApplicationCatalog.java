@@ -3,6 +3,7 @@ package cf.explorer.catalog;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Function;
 
 public record ApplicationCatalog(int organizations, int spaces, List<App> apps) {
   public ApplicationCatalog {
@@ -30,6 +31,11 @@ public record ApplicationCatalog(int organizations, int spaces, List<App> apps) 
   }
 
   public List<App> filter(String query) {
+    return filter(query, app -> "");
+  }
+
+  /** Filters like {@link #filter(String)}, also matching the extra text supplied per app. */
+  public List<App> filter(String query, Function<App, String> extraText) {
     if (query.isBlank()) {
       return apps;
     }
@@ -37,6 +43,7 @@ public record ApplicationCatalog(int organizations, int spaces, List<App> apps) 
         .map(token -> token.toLowerCase(Locale.ROOT)).toList();
     return apps.stream().filter(app -> tokens.stream().allMatch(token ->
         contains(app.name(), token) || contains(app.state(), token)
+            || contains(extraText.apply(app), token)
             || contains(app.spaceName(), token) || contains(app.orgName(), token)
             || contains(app.guid(), token) || contains(app.spaceGuid(), token)
             || contains(app.orgGuid(), token)

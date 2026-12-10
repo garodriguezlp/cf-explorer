@@ -19,6 +19,8 @@
 //SOURCES ExplorerScreen.java
 //SOURCES browser/AppsManagerUrl.java
 //SOURCES browser/BrowserLauncher.java
+//SOURCES catalog/AppStatus.java
+//SOURCES catalog/AppStatusService.java
 //SOURCES catalog/ApplicationCatalog.java
 //SOURCES catalog/CachedCatalogService.java
 //SOURCES catalog/CatalogCacheStore.java
